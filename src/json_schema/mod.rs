@@ -233,6 +233,41 @@ mod tests {
     }
 
     #[test]
+    fn bounded_number_parts_require_digits_after_separator() {
+        for (schema, valid, invalid) in [
+            (
+                r#"{"type":"number","maxDigitsFraction":2}"#,
+                ["1", "1.23", "1e+2"],
+                ["1.", "1.234"],
+            ),
+            (
+                r#"{"type":"number","maxDigitsExponent":2}"#,
+                ["1", "1e+23", "1.2"],
+                ["1e+", "1e+234"],
+            ),
+            (
+                r#"{"type":"number","maxDigitsFraction":0}"#,
+                ["1", "2", "1e+2"],
+                ["1.", "1.2"],
+            ),
+            (
+                r#"{"type":"number","maxDigitsExponent":0}"#,
+                ["1", "2", "1.2"],
+                ["1e+", "1e+2"],
+            ),
+        ] {
+            let pattern = regex_from_str(schema, None, None).unwrap();
+            let regex = Regex::new(&format!("^(?:{pattern})$")).unwrap();
+            for value in valid {
+                assert!(regex.is_match(value), "{schema} rejected {value}");
+            }
+            for value in invalid {
+                assert!(!regex.is_match(value), "{schema} accepted {value}");
+            }
+        }
+    }
+
+    #[test]
     fn test_schema_matches_regex() {
         for (schema, regex, a_match, not_a_match) in [
             // ==========================================================

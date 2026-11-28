@@ -447,16 +447,15 @@ impl<'a> Parser<'a> {
                 1,
             )?;
 
-            let (min_digits_fraction, max_digits_fraction) = Self::validate_quantifiers(
+            let fraction = Self::optional_number_group(
+                r"\.",
                 obj.get("minDigitsFraction").and_then(Value::as_u64),
                 obj.get("maxDigitsFraction").and_then(Value::as_u64),
-                0,
             )?;
-
-            let (min_digits_exponent, max_digits_exponent) = Self::validate_quantifiers(
+            let exponent = Self::optional_number_group(
+                "[eE][+-]",
                 obj.get("minDigitsExponent").and_then(Value::as_u64),
                 obj.get("maxDigitsExponent").and_then(Value::as_u64),
-                0,
             )?;
 
             let integers_quantifier = match (min_digits_integer, max_digits_integer) {
@@ -466,27 +465,28 @@ impl<'a> Parser<'a> {
                 (None, None) => "*".to_string(),
             };
 
-            let fraction_quantifier = match (min_digits_fraction, max_digits_fraction) {
-                (Some(min), Some(max)) => format!("{{{},{}}}", min, max),
-                (Some(min), None) => format!("{{{},}}", min),
-                (None, Some(max)) => format!("{{0,{}}}", max),
-                (None, None) => "+".to_string(),
-            };
-
-            let exponent_quantifier = match (min_digits_exponent, max_digits_exponent) {
-                (Some(min), Some(max)) => format!("{{{},{}}}", min, max),
-                (Some(min), None) => format!("{{{},}}", min),
-                (None, Some(max)) => format!("{{0,{}}}", max),
-                (None, None) => "+".to_string(),
-            };
-
             Ok(format!(
-                r"((-)?(0|[1-9][0-9]{}))(\.[0-9]{})?([eE][+-][0-9]{})?",
-                integers_quantifier, fraction_quantifier, exponent_quantifier
+                r"((-)?(0|[1-9][0-9]{integers_quantifier})){fraction}{exponent}"
             ))
         } else {
             let format_type = types::JsonType::Number;
             Ok(format_type.to_regex().to_string())
+        }
+    }
+
+    fn optional_number_group(prefix: &str, min: Option<u64>, max: Option<u64>) -> Result<String> {
+        let min = min.unwrap_or(0);
+        if max.is_some_and(|max| max < min) {
+            return Err(Error::MaxBoundError);
+        }
+
+        // A fractional or exponent part can be omitted, but its separator
+        // must be followed by at least one digit whenever it is present.
+        match max {
+            Some(0) => Ok(String::new()),
+            Some(max) => Ok(format!("({prefix}[0-9]{{{},{max}}})?", min.max(1))),
+            None if min > 1 => Ok(format!("({prefix}[0-9]{{{min},}})?")),
+            None => Ok(format!("({prefix}[0-9]+)?")),
         }
     }
 

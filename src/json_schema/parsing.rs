@@ -279,6 +279,11 @@ impl<'a> Parser<'a> {
                     self.whitespace_pattern
                 ))
             }
+            Value::String(_) => {
+                let json_string = serde_json::to_string(value)?;
+                let escaped_segments = json_string.split('/').map(escape).collect::<Vec<_>>();
+                Ok(escaped_segments.join(r"(?:/|\\/)"))
+            }
             _ => {
                 let json_string = serde_json::to_string(value)?;
                 Ok(regex::escape(&json_string))
@@ -669,5 +674,67 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::index::Index;
+    use crate::json_schema::regex_from_str;
+    use crate::vocabulary::Vocabulary;
+
+    fn index_for_schema(schema: &str) -> Index {
+        let regex = regex_from_str(schema, None, None).expect("schema should compile");
+        let mut vocabulary = Vocabulary::new(127);
+
+        for token_id in 32_u8..=126 {
+            vocabulary
+                .try_insert(char::from(token_id).to_string(), u32::from(token_id))
+                .expect("ASCII token should be inserted");
+        }
+
+        Index::new(&regex, &vocabulary).expect("index should compile")
+    }
+
+    fn accepts(index: &Index, input: &str) -> bool {
+        let mut state = index.initial_state();
+
+        for token in input.chars() {
+            let Some(next_state) = index.next_state(&state, &(token as u32)) else {
+                return false;
+            };
+            state = next_state;
+        }
+
+        index.is_final_state(&state)
+    }
+
+    #[test]
+    fn enum_string_accepts_equivalent_solidus_spellings() {
+        let schema = r#"{"type":"string","enum":["a/b"]}"#;
+        let index = index_for_schema(schema);
+
+        assert!(accepts(&index, r#""a/b""#));
+        assert!(accepts(&index, r#""a\/b""#));
+        assert!(!accepts(&index, r#""a/c""#));
+    }
+
+    #[test]
+    fn const_string_accepts_equivalent_solidus_spellings() {
+        let schema = r#"{"const":"a/b"}"#;
+        let index = index_for_schema(schema);
+
+        assert!(accepts(&index, r#""a/b""#));
+        assert!(accepts(&index, r#""a\/b""#));
+        assert!(!accepts(&index, r#""a/c""#));
+    }
+
+    #[test]
+    fn nested_enum_string_accepts_equivalent_solidus_spellings() {
+        let schema = r#"{"enum":[{"path":"a/b"}]}"#;
+        let index = index_for_schema(schema);
+
+        assert!(accepts(&index, r#"{"path":"a\/b"}"#));
+        assert!(!accepts(&index, r#"{"path":"a/c"}"#));
     }
 }

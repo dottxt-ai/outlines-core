@@ -161,6 +161,24 @@ pip install -e ".[test]"
 pre-commit install
 ```
 
+#### Windows source builds
+
+To build from source on Windows x64 or ARM64, you need to set up Python, Rust, and
+Visual Studio C++ build tools matching your architecture, with Cargo, LLVM,
+CMake, and Ninja on `PATH` (also NASM for x64). Start PowerShell from the matching
+Visual Studio Native Tools Command Prompt and activate your Python virtual
+environment. Then set the necessary environment variables and build from the
+repository root. For example, on ARM64 (for x64, replace
+`aarch64_pc_windows_msvc` with `x86_64_pc_windows_msvc`):
+
+```powershell
+$env:CC_aarch64_pc_windows_msvc = "clang-cl"
+$env:CXX_aarch64_pc_windows_msvc = "clang-cl"
+$env:CMAKE_GENERATOR = "Ninja"
+$env:CARGO_TARGET_DIR = Join-Path $PWD "target\windows-clang-cl"
+python -m pip install .
+```
+
 ### Before pushing your code
 
 If working with Python bindings don't forget to build Rust extension before testing, for example, in debug mode:

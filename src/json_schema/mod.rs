@@ -1269,6 +1269,37 @@ mod tests {
     }
 
     #[test]
+    fn test_enum_with_type() {
+        let schema = r#"{"type":"object","enum":[{"label":"example"},"other"]}"#;
+        let pattern = regex_from_str(schema, None, None).unwrap();
+        let regex = regex::Regex::new(&format!("^(?:{pattern})$")).unwrap();
+        assert!(regex.is_match(r#"{"label":"example"}"#));
+        assert!(!regex.is_match(r#""other""#));
+    }
+
+    #[test]
+    fn test_enum_with_union_type() {
+        let schema = r#"{"type":["integer","null"],"enum":[2,2.5,null,"other"]}"#;
+        let pattern = regex_from_str(schema, None, None).unwrap();
+        let regex = Regex::new(&format!("^(?:{pattern})$")).unwrap();
+        for value in ["2", "null"] {
+            should_match(&regex, value);
+        }
+        for value in ["2.5", r#""other""#] {
+            should_not_match(&regex, value);
+        }
+    }
+
+    #[test]
+    fn test_enum_disjoint_from_type() {
+        let schema = r#"{"type":"object","enum":[null,"other"]}"#;
+        assert!(matches!(
+            regex_from_str(schema, None, None),
+            Err(crate::Error::UnsupportedJsonSchema(_))
+        ));
+    }
+
+    #[test]
     fn test_unconstrained_others() {
         for (schema, a_match, not_a_match) in [
             // Unconstrained Object

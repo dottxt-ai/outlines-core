@@ -234,12 +234,51 @@ impl<'a> Parser<'a> {
     fn parse_enum(&mut self, obj: &serde_json::Map<String, Value>) -> Result<String> {
         match obj.get("enum") {
             Some(Value::Array(enum_values)) => {
-                let choices: Result<Vec<String>> = enum_values
-                    .iter()
-                    .map(|choice| self.parse_const_value(choice))
-                    .collect();
+                let types = match obj.get("type") {
+                    None => Vec::new(),
+                    Some(Value::String(kind)) => vec![kind.as_str()],
+                    Some(Value::Array(kinds)) => kinds
+                        .iter()
+                        .map(|kind| kind.as_str().ok_or(Error::TypeMustBeAStringOrArray))
+                        .collect::<Result<Vec<_>>>()?,
+                    _ => return Err(Error::TypeMustBeAStringOrArray),
+                };
+                for &kind in &types {
+                    if !matches!(
+                        kind,
+                        "string" | "number" | "integer" | "array" | "object" | "boolean" | "null"
+                    ) {
+                        return Err(Error::UnsupportedType(Box::from(kind)));
+                    }
+                }
 
-                let choices = choices?;
+                let choices = enum_values
+                    .iter()
+                    .filter(|choice| {
+                        obj.get("type").is_none()
+                            || types.iter().any(|kind| match *kind {
+                                "string" => choice.is_string(),
+                                "number" => choice.is_number(),
+                                "integer" => choice.as_number().is_some_and(|n| {
+                                    n.is_i64()
+                                        || n.is_u64()
+                                        || n.as_f64().is_some_and(|f| f.fract() == 0.0)
+                                }),
+                                "array" => choice.is_array(),
+                                "object" => choice.is_object(),
+                                "boolean" => choice.is_boolean(),
+                                "null" => choice.is_null(),
+                                _ => false,
+                            })
+                    })
+                    .map(|choice| self.parse_const_value(choice))
+                    .collect::<Result<Vec<_>>>()?;
+
+                if choices.is_empty() {
+                    return Err(Error::UnsupportedJsonSchema(Box::new(Value::Object(
+                        obj.clone(),
+                    ))));
+                }
                 Ok(format!(r"({})", choices.join("|")))
             }
             _ => Err(Error::EnumMustBeAnArray),

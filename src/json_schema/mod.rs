@@ -1657,4 +1657,42 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn nullable_recursive_ref_falls_back_to_null_at_recursion_limit() {
+        // Pydantic's schema for `next: Optional["Node"]` without a default.
+        let schema = r##"{
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "next": {"anyOf": [{"$ref": "#/$defs/Node"}, {"type": "null"}]}
+                    },
+                    "required": ["name", "next"]
+                }
+            },
+            "$ref": "#/$defs/Node"
+        }"##;
+
+        let regex = regex_from_str(schema, None, None).expect("To regex failed");
+        let re = Regex::new(&regex).expect("Regex failed");
+        should_match(
+            &re,
+            r#"{"name": "a", "next": {"name": "b", "next": {"name": "c", "next": {"name": "d", "next": null}}}}"#,
+        );
+        should_not_match(
+            &re,
+            r#"{"name": "a", "next": {"name": "b", "next": {"name": "c", "next": {"name": "d",}}}}"#,
+        );
+
+        // The same for `oneOf`.
+        let regex =
+            regex_from_str(&schema.replace("anyOf", "oneOf"), None, None).expect("To regex failed");
+        let re = Regex::new(&regex).expect("Regex failed");
+        should_match(
+            &re,
+            r#"{"name": "a", "next": {"name": "b", "next": {"name": "c", "next": {"name": "d", "next": null}}}}"#,
+        );
+    }
 }

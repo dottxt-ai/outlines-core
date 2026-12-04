@@ -185,10 +185,7 @@ impl<'a> Parser<'a> {
     fn parse_any_of(&mut self, obj: &serde_json::Map<String, Value>) -> Result<String> {
         match obj.get("anyOf") {
             Some(Value::Array(any_of)) => {
-                let subregexes: Result<Vec<String>> =
-                    any_of.iter().map(|t| self.to_regex(t)).collect();
-
-                let subregexes = subregexes?;
+                let subregexes = self.parse_alternatives(any_of)?;
 
                 Ok(format!(r"({})", subregexes.join("|")))
             }
@@ -199,10 +196,7 @@ impl<'a> Parser<'a> {
     fn parse_one_of(&mut self, obj: &serde_json::Map<String, Value>) -> Result<String> {
         match obj.get("oneOf") {
             Some(Value::Array(one_of)) => {
-                let subregexes: Result<Vec<String>> =
-                    one_of.iter().map(|t| self.to_regex(t)).collect();
-
-                let subregexes = subregexes?;
+                let subregexes = self.parse_alternatives(one_of)?;
                 let xor_patterns: Vec<String> = subregexes
                     .into_iter()
                     .map(|subregex| format!(r"(?:{})", subregex))
@@ -211,6 +205,24 @@ impl<'a> Parser<'a> {
                 Ok(format!(r"({})", xor_patterns.join("|")))
             }
             _ => Err(Error::OneOfMustBeAnArray),
+        }
+    }
+
+    // Alternatives that only hit the recursion limit are left out, so that the
+    // deepest level of `anyOf: [{"$ref": ...}, {"type": "null"}]` still allows `null`.
+    fn parse_alternatives(&mut self, alternatives: &[Value]) -> Result<Vec<String>> {
+        let mut subregexes = Vec::with_capacity(alternatives.len());
+        let mut recursion_limit = None;
+        for alternative in alternatives {
+            match self.to_regex(alternative) {
+                Ok(regex) => subregexes.push(regex),
+                Err(e) if e.is_recursion_limit() => recursion_limit = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        match recursion_limit {
+            Some(e) if subregexes.is_empty() => Err(e),
+            _ => Ok(subregexes),
         }
     }
 

@@ -304,17 +304,15 @@ impl<'a> Parser<'a> {
                 let referenced_schema = Self::resolve_local_ref(self.root, &path_parts)?;
                 self.to_regex(referenced_schema)
             }
-            [base, fragment] => {
-                if let Some(id) = self.root["$id"].as_str() {
-                    if *base == id || base.is_empty() {
-                        let path_parts: Vec<&str> =
-                            fragment.split('/').filter(|&s| !s.is_empty()).collect();
-                        let referenced_schema = Self::resolve_local_ref(self.root, &path_parts)?;
-                        return self.to_regex(referenced_schema);
-                    }
+            [base, fragment] => match self.root["$id"].as_str() {
+                Some(id) if *base == id || base.is_empty() => {
+                    let path_parts: Vec<&str> =
+                        fragment.split('/').filter(|&s| !s.is_empty()).collect();
+                    let referenced_schema = Self::resolve_local_ref(self.root, &path_parts)?;
+                    self.to_regex(referenced_schema)
                 }
-                Err(Error::ExternalReferencesNotSupported(Box::from(ref_path)))
-            }
+                _ => Err(Error::ExternalReferencesNotSupported(Box::from(ref_path))),
+            },
             _ => Err(Error::InvalidReferenceFormat(Box::from(ref_path))),
         };
         self.recursion_depth -= 1;

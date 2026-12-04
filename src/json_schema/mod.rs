@@ -1657,4 +1657,28 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn id_prefixed_refs_do_not_exhaust_recursion_depth() {
+        // Sibling, non-recursive references written as `$id#/...` must each
+        // resolve, however many of them there are.
+        let schema = r##"{
+            "$id": "customer",
+            "type": "object",
+            "$defs": {"name": {"type": "string"}},
+            "properties": {
+                "a": {"$ref": "customer#/$defs/name"},
+                "b": {"$ref": "customer#/$defs/name"},
+                "c": {"$ref": "customer#/$defs/name"},
+                "d": {"$ref": "customer#/$defs/name"},
+                "e": {"$ref": "customer#/$defs/name"}
+            },
+            "required": ["a", "b", "c", "d", "e"]
+        }"##;
+
+        let regex = regex_from_str(schema, None, None).expect("To regex failed");
+        let re = Regex::new(&regex).expect("Regex failed");
+        should_match(&re, r#"{"a": "1", "b": "2", "c": "3", "d": "4", "e": "5"}"#);
+        should_not_match(&re, r#"{"a": "1", "b": "2", "c": "3", "d": "4"}"#);
+    }
 }

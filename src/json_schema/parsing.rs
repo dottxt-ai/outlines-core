@@ -83,7 +83,16 @@ impl<'a> Parser<'a> {
                 })
             })?
             .join("|");
-        Ok(regex)
+        if self
+            .root
+            .as_object()
+            .is_some_and(|schema| schema.is_empty())
+        {
+            // Preserve the standalone empty schema's regex.
+            Ok(regex)
+        } else {
+            Ok(format!("(?:{regex})"))
+        }
     }
 
     fn parse_properties(&mut self, obj: &serde_json::Map<String, Value>) -> Result<String> {

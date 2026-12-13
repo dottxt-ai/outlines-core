@@ -1269,6 +1269,27 @@ mod tests {
     }
 
     #[test]
+    fn test_unconstrained_property() {
+        let schema = r#"{"type":"object","properties":{"value":{}},"required":["value"]}"#;
+        let regex = regex_from_str(schema, None, None).expect("To regex failed");
+        let re = Regex::new(&regex).expect("Regex failed");
+
+        for value in [
+            r#"{"value":null}"#,
+            r#"{"value":[]}"#,
+            r#"{"value":true}"#,
+            r#"{"value":1}"#,
+            r#"{"value":"text"}"#,
+            r#"{"value":{}}"#,
+        ] {
+            should_match(&re, value);
+        }
+        for value in ["null", "[]", "{}", "true"] {
+            should_not_match(&re, value);
+        }
+    }
+
+    #[test]
     fn test_unconstrained_others() {
         for (schema, a_match, not_a_match) in [
             // Unconstrained Object

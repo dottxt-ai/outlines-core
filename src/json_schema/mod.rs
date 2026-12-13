@@ -1269,6 +1269,36 @@ mod tests {
     }
 
     #[test]
+    fn properties_only_constrain_object_instances() {
+        for (schema, valid, invalid) in [
+            (
+                r#"{"type":"array","properties":{},"items":{"type":"string"}}"#,
+                vec!["[]", r#"["x"]"#],
+                vec!["{}", "[1]"],
+            ),
+            (
+                r#"{"type":"array","properties":{},"prefixItems":[{"type":"integer"}]}"#,
+                vec!["[1]"],
+                vec!["{}", r#"["x"]"#],
+            ),
+            (
+                r#"{"type":["array","object"],"items":{"type":"string"},"properties":{"x":{"type":"integer"}},"required":["x"]}"#,
+                vec![r#"["x"]"#, r#"{"x":1}"#],
+                vec!["{}", "[1]", r#"{"x":"wrong"}"#],
+            ),
+        ] {
+            let regex = regex_from_str(schema, None, None).unwrap();
+            let re = Regex::new(&format!("^(?:{regex})$")).unwrap();
+            for value in valid {
+                assert!(re.is_match(value), "should accept {value} for {schema}");
+            }
+            for value in invalid {
+                assert!(!re.is_match(value), "should reject {value} for {schema}");
+            }
+        }
+    }
+
+    #[test]
     fn test_unconstrained_others() {
         for (schema, a_match, not_a_match) in [
             // Unconstrained Object

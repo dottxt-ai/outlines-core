@@ -50,7 +50,12 @@ impl<'a> Parser<'a> {
     pub fn to_regex(&mut self, json: &Value) -> Result<String> {
         match json {
             Value::Object(obj) if obj.is_empty() => self.parse_empty_object(),
-            Value::Object(obj) if obj.contains_key("properties") => self.parse_properties(obj),
+            Value::Object(obj)
+                if obj.contains_key("properties")
+                    && obj.get("type").is_none_or(|ty| ty == "object") =>
+            {
+                self.parse_properties(obj)
+            }
             Value::Object(obj) if obj.contains_key("allOf") => self.parse_all_of(obj),
             Value::Object(obj) if obj.contains_key("anyOf") => self.parse_any_of(obj),
             Value::Object(obj) if obj.contains_key("oneOf") => self.parse_one_of(obj),
@@ -360,6 +365,7 @@ impl<'a> Parser<'a> {
             "number" => self.parse_number_type(obj),
             "integer" => self.parse_integer_type(obj),
             "array" => self.parse_array_type(obj),
+            "object" if obj.contains_key("properties") => self.parse_properties(obj),
             "object" => self.parse_object_type(obj),
             "boolean" => self.parse_boolean_type(),
             "null" => self.parse_null_type(),

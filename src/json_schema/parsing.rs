@@ -593,7 +593,7 @@ impl<'a> Parser<'a> {
         if let Some(items) = obj.get("items") {
             let items_regex = self.to_regex(items)?;
             Ok(format!(
-                r"\[{0}(({1})(,{0}({1})){2}){3}{0}\]",
+                r"\[{0}(({1})({0},{0}({1})){2}){3}{0}\]",
                 self.whitespace_pattern, items_regex, num_repeats, allow_empty
             ))
         } else {
@@ -619,7 +619,7 @@ impl<'a> Parser<'a> {
             let regexes_joined = regexes.join("|");
 
             Ok(format!(
-                r"\[{0}(({1})(,{0}({1})){2}){3}{0}\]",
+                r"\[{0}(({1})({0},{0}({1})){2}){3}{0}\]",
                 self.whitespace_pattern, regexes_joined, num_repeats, allow_empty
             ))
         }

@@ -481,7 +481,7 @@ impl<'a> Parser<'a> {
             };
 
             Ok(format!(
-                r"((-)?(0|[1-9][0-9]{}))(\.[0-9]{})?([eE][+-][0-9]{})?",
+                r"((-)?(0|[1-9][0-9]{}))(\.[0-9]{})?([eE][+-]?[0-9]{})?",
                 integers_quantifier, fraction_quantifier, exponent_quantifier
             ))
         } else {

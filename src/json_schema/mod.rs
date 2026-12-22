@@ -1269,6 +1269,33 @@ mod tests {
     }
 
     #[test]
+    fn test_object_keys_match_literal_json_strings() {
+        for (schema, valid, invalid) in [
+            (r#"{"const":{"a.b":1}}"#, r#"{"a.b":1}"#, r#"{"aXb":1}"#),
+            (
+                r#"{"enum":[{"x+":{"a\tb":1}}]}"#,
+                r#"{"x+":{"a\tb":1}}"#,
+                r#"{"xx":{"a\tb":1}}"#,
+            ),
+            (
+                r#"{"properties":{"say \"hi\"":{"type":"integer"}},"required":["say \"hi\""]}"#,
+                r#"{"say \"hi\"":1}"#,
+                r#"{"say "hi"":1}"#,
+            ),
+            (
+                r#"{"properties":{"a\\n":{"type":"integer"}}}"#,
+                r#"{"a\\n":1}"#,
+                r#"{"a\n":1}"#,
+            ),
+        ] {
+            let regex = regex_from_str(schema, None, None).expect("To regex failed");
+            let re = Regex::new(&regex).expect("Regex failed");
+            should_match(&re, valid);
+            should_not_match(&re, invalid);
+        }
+    }
+
+    #[test]
     fn test_unconstrained_others() {
         for (schema, a_match, not_a_match) in [
             // Unconstrained Object

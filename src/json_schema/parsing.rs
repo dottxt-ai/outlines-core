@@ -86,6 +86,11 @@ impl<'a> Parser<'a> {
         Ok(regex)
     }
 
+    fn escape_key(key: &str) -> Result<String> {
+        // Match the serialized JSON string, including its quotes, as literal regex text.
+        Ok(escape(&serde_json::to_string(key)?))
+    }
+
     fn parse_properties(&mut self, obj: &serde_json::Map<String, Value>) -> Result<String> {
         let mut regex = String::from(r"\{");
 
@@ -115,8 +120,8 @@ impl<'a> Parser<'a> {
                 .unwrap();
 
             for (i, (name, value)) in properties.iter().enumerate() {
-                let mut subregex =
-                    format!(r#"{0}"{1}"{0}:{0}"#, self.whitespace_pattern, escape(name));
+                let key = Self::escape_key(name)?;
+                let mut subregex = format!("{0}{key}{0}:{0}", self.whitespace_pattern);
                 subregex += &mut match self.to_regex(value) {
                     Ok(regex) => regex,
                     Err(e) if e.is_recursion_limit() => continue,
@@ -140,8 +145,8 @@ impl<'a> Parser<'a> {
         } else {
             let mut property_subregexes = Vec::new();
             for (name, value) in properties.iter() {
-                let mut subregex =
-                    format!(r#"{0}"{1}"{0}:{0}"#, self.whitespace_pattern, escape(name));
+                let key = Self::escape_key(name)?;
+                let mut subregex = format!("{0}{key}{0}:{0}", self.whitespace_pattern);
                 subregex += &mut match self.to_regex(value) {
                     Ok(regex) => regex,
                     Err(e) if e.is_recursion_limit() => continue,
@@ -268,9 +273,12 @@ impl<'a> Parser<'a> {
                 let inner_regex = obj
                     .iter()
                     .map(|(key, value)| {
-                        self.parse_const_value(value).map(|value_regex| {
-                            format!(r#""{key}"{0}:{0}{value_regex}"#, self.whitespace_pattern)
-                        })
+                        let key = Self::escape_key(key)?;
+                        let value_regex = self.parse_const_value(value)?;
+                        Ok(format!(
+                            "{key}{0}:{0}{value_regex}",
+                            self.whitespace_pattern
+                        ))
                     })
                     .collect::<Result<Vec<String>>>()?
                     .join(format!("{0},{0}", self.whitespace_pattern).as_str());

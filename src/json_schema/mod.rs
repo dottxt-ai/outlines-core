@@ -678,6 +678,8 @@ mod tests {
                 ],
                 vec![
                     "2018-11-13",
+                    r#""２０２５-11-12""#, // fullwidth digits in year
+                    r#""202٥-11-12""#, // mixed ASCII and Arabic-Indic digits
                     r#""2015-13-01""#, // incorrect month
                     r#""2022-01""#, // missing day
                     r#""2022/12/01""#, // incorrect separator

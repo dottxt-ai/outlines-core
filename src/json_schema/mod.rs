@@ -95,6 +95,12 @@
 //!
 //! Only local references are currently being supported.
 //!
+//! A local `$ref` is intersected with its sibling validation keywords: the
+//! instance must satisfy the referenced schema and those siblings. Annotation
+//! keywords beside `$ref` do not change the generated expression. An
+//! unsatisfiable intersection compiles to a never-matching expression. A
+//! user-written empty `enum` is left unchanged.
+//!
 //! ### Unconstrained objects
 //!
 //! An empty object means unconstrained, allowing any JSON type.
@@ -1656,5 +1662,451 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn assert_schema_accepts(schema: &str, accept: &[&str], reject: &[&str]) {
+        let regex = regex_from_str(schema, None, None).unwrap_or_else(|err| {
+            panic!("expected schema to compile, got {err}\nschema:\n{schema}")
+        });
+        let re = Regex::new(&regex)
+            .unwrap_or_else(|err| panic!("compiled regex is invalid: {err}\n{regex}"));
+        for value in accept {
+            should_match(&re, value);
+        }
+        for value in reject {
+            should_not_match(&re, value);
+        }
+    }
+
+    /// Object schema used by the Draft 2020-12 `$ref` sibling regression.
+    /// `a` is required, so `{}` is not a valid instance.
+    const REF_TARGET: &str = r#"{
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+        "required": ["a"],
+        "additionalProperties": false
+    }"#;
+
+    fn schema_with_target(rest: &str) -> String {
+        format!(
+            r#"{{"$defs":{{"target":{target}}}, {rest}}}"#,
+            target = REF_TARGET
+        )
+    }
+
+    #[test]
+    fn local_ref_alone_still_enforces_target() {
+        // Control for issue #301: a reference with no sibling keywords keeps the
+        // referenced `required` constraint and matches compiling the target itself.
+        let alone = schema_with_target(r##""$ref": "#/$defs/target""##);
+        let alone_regex = regex_from_str(&alone, None, None).expect("ref alone compiles");
+        let target_regex = regex_from_str(REF_TARGET, None, None).expect("target compiles");
+        assert_eq!(alone_regex, target_regex);
+
+        assert_schema_accepts(
+            &alone,
+            &[r#"{"a":"x"}"#],
+            &[r#"{}"#, r#"{"a":1}"#, r#"{"a":"x","b":1}"#],
+        );
+    }
+
+    #[test]
+    fn local_ref_with_sibling_properties() {
+        // Reporter's example: outer `properties` must not drop the referenced
+        // `required: ["a"]`. The merged schema accepts the same instances as the
+        // reference alone.
+        let alone = schema_with_target(r##""$ref": "#/$defs/target""##);
+        let with_properties = schema_with_target(
+            r##""$ref": "#/$defs/target",
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "additionalProperties": false"##,
+        );
+
+        let alone_regex = regex_from_str(&alone, None, None).expect("ref alone compiles");
+        let with_properties_regex =
+            regex_from_str(&with_properties, None, None).expect("ref with properties compiles");
+        assert_eq!(with_properties_regex, alone_regex);
+
+        assert_schema_accepts(
+            &with_properties,
+            &[r#"{"a":"x"}"#, r#"{ "a" : "x" }"#],
+            &[r#"{}"#, r#"{"a":1}"#, r#"{"a":"x","extra":true}"#],
+        );
+    }
+
+    #[test]
+    fn local_ref_with_sibling_required_only() {
+        let schema = r##"{
+            "$defs": {
+                "target": {
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "string"},
+                        "b": {"type": "integer"}
+                    }
+                }
+            },
+            "$ref": "#/$defs/target",
+            "required": ["a"]
+        }"##;
+        assert_schema_accepts(
+            schema,
+            &[r#"{"a":"x"}"#, r#"{"a":"x","b":1}"#],
+            &[r#"{}"#, r#"{"b":1}"#, r#"{"a":1}"#],
+        );
+    }
+
+    #[test]
+    fn local_ref_with_sibling_type() {
+        // Sibling `type` and `maxLength` stay in force together with the target.
+        let bounded = r##"{
+            "$defs": {"target": {"type": "string", "minLength": 2}},
+            "$ref": "#/$defs/target",
+            "type": "string",
+            "maxLength": 4
+        }"##;
+        assert_schema_accepts(
+            bounded,
+            &[r#""ab""#, r#""abcd""#],
+            &[r#""a""#, r#""abcde""#, "1", "true", "null"],
+        );
+
+        // Sibling `type` makes a length-only target compilable, and keeps those bounds.
+        let typed = r##"{
+            "$defs": {"target": {"minLength": 2, "maxLength": 4}},
+            "$ref": "#/$defs/target",
+            "type": "string"
+        }"##;
+        assert_schema_accepts(
+            typed,
+            &[r#""ab""#, r#""abcd""#],
+            &[r#""a""#, r#""abcde""#, "1"],
+        );
+
+        // Sibling `type` filters values allowed by the referenced enum.
+        let filtered = r##"{
+            "$defs": {"target": {"enum": ["red", "blue", 1, null]}},
+            "$ref": "#/$defs/target",
+            "type": "string"
+        }"##;
+        assert_schema_accepts(
+            filtered,
+            &[r#""red""#, r#""blue""#],
+            &["1", "null", r#""green""#, "true"],
+        );
+
+        // Conflicting sibling type: nothing satisfies both schemas.
+        let conflict = r##"{
+            "$defs": {"target": {"type": "string"}},
+            "$ref": "#/$defs/target",
+            "type": "integer"
+        }"##;
+        let conflict_regex = regex_from_str(conflict, None, None).expect("conflict compiles");
+        assert_eq!(conflict_regex, r"(\b\B)");
+        assert_schema_accepts(conflict, &[], &[r#""a""#, "1", "true", "null", r#"{}"#]);
+    }
+
+    #[test]
+    fn local_ref_with_sibling_all_of() {
+        let schema = r##"{
+            "$defs": {
+                "target": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                    "required": ["a"]
+                }
+            },
+            "$ref": "#/$defs/target",
+            "allOf": [
+                {
+                    "type": "object",
+                    "properties": {"b": {"type": "integer"}},
+                    "required": ["b"]
+                }
+            ]
+        }"##;
+        assert_schema_accepts(
+            schema,
+            &[r#"{"a":"x","b":1}"#],
+            &[r#"{}"#, r#"{"a":"x"}"#, r#"{"b":1}"#, r#"{"a":1,"b":1}"#],
+        );
+    }
+
+    #[test]
+    fn local_ref_with_sibling_any_of() {
+        // Target requires length >= 2. Branches allow length <= 3 or length >= 5,
+        // so length 4 is rejected while both sides of the union are reachable.
+        let schema = r##"{
+            "$defs": {"target": {"type": "string", "minLength": 2}},
+            "$ref": "#/$defs/target",
+            "anyOf": [
+                {"maxLength": 3},
+                {"minLength": 5}
+            ]
+        }"##;
+        assert_schema_accepts(
+            schema,
+            &[r#""ab""#, r#""abc""#, r#""abcde""#, r#""abcdef""#],
+            &[r#""a""#, r#""abcd""#, "12", "true"],
+        );
+    }
+
+    #[test]
+    fn local_ref_target_is_itself_a_ref() {
+        let schema = r##"{
+            "$defs": {
+                "alias": {"$ref": "#/$defs/target"},
+                "target": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                    "required": ["a"],
+                    "additionalProperties": false
+                }
+            },
+            "$ref": "#/$defs/alias",
+            "properties": {"a": {"minLength": 3}},
+            "required": ["a"]
+        }"##;
+        assert_schema_accepts(
+            schema,
+            &[r#"{"a":"abc"}"#, r#"{"a":"abcd"}"#],
+            &[r#"{}"#, r#"{"a":"ab"}"#, r#"{"a":1}"#],
+        );
+    }
+
+    #[test]
+    fn local_ref_annotation_siblings_match_ref_alone() {
+        let alone = schema_with_target(r##""$ref": "#/$defs/target""##);
+        let annotated = format!(
+            r##"{{
+                "$defs": {{
+                    "target": {target},
+                    "extra": {{"type": "integer"}}
+                }},
+                "definitions": {{"legacy": {{"type": "string"}}}},
+                "$id": "local",
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$comment": "annotation only",
+                "title": "T",
+                "description": "d",
+                "default": {{}},
+                "examples": [{{}}],
+                "deprecated": false,
+                "readOnly": true,
+                "writeOnly": false,
+                "$anchor": "A",
+                "$dynamicAnchor": "B",
+                "$ref": "#/$defs/target"
+            }}"##,
+            target = REF_TARGET
+        );
+        let alone_regex = regex_from_str(&alone, None, None).expect("ref alone compiles");
+        let annotated_regex =
+            regex_from_str(&annotated, None, None).expect("annotated ref compiles");
+        assert_eq!(annotated_regex, alone_regex);
+    }
+
+    #[test]
+    fn local_ref_string_schema_with_sibling_constraints() {
+        let lengths = r##"{
+            "$defs": {"s": {"type": "string", "minLength": 1}},
+            "$ref": "#/$defs/s",
+            "minLength": 3,
+            "maxLength": 5
+        }"##;
+        assert_schema_accepts(
+            lengths,
+            &[r#""abc""#, r#""abcde""#],
+            &[r#""ab""#, r#""abcdef""#, "1"],
+        );
+
+        let format_schema = r##"{
+            "$defs": {"s": {"type": "string"}},
+            "$ref": "#/$defs/s",
+            "format": "email"
+        }"##;
+        assert_schema_accepts(
+            format_schema,
+            &[r#""user@example.com""#],
+            &[r#""not-an-email""#, r#""username@.com""#, "1"],
+        );
+    }
+
+    #[test]
+    fn local_ref_sibling_additional_properties_false_wins() {
+        let schema = r##"{
+            "$defs": {
+                "target": {
+                    "type": "object",
+                    "additionalProperties": {"type": "integer"}
+                }
+            },
+            "$ref": "#/$defs/target",
+            "additionalProperties": false
+        }"##;
+        assert_schema_accepts(
+            schema,
+            &[r#"{}"#, r#"{ }"#],
+            &[r#"{"a":1}"#, r#"{"a":"x"}"#],
+        );
+    }
+
+    #[test]
+    fn local_ref_recursive_with_siblings_terminates() {
+        let schema = r##"{
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "child": {"$ref": "#/$defs/node"}
+                    },
+                    "required": ["name"]
+                }
+            },
+            "$ref": "#/$defs/node",
+            "properties": {"extra": {"type": "integer"}}
+        }"##;
+        let regex = regex_from_str(schema, None, Some(2)).expect("recursive ref terminates");
+        let re = Regex::new(&regex).expect("regex");
+        should_match(&re, r#"{"name":"a"}"#);
+        should_match(&re, r#"{"name":"a","extra":1}"#);
+        should_not_match(&re, r#"{}"#);
+        should_not_match(&re, r#"{"extra":1}"#);
+    }
+
+    #[test]
+    fn local_ref_external_and_invalid_still_error() {
+        let external = r#"{
+            "$ref": "https://example.com/schema.json#/$defs/target",
+            "type": "object",
+            "properties": {"a": {"type": "string"}}
+        }"#;
+        match regex_from_str(external, None, None) {
+            Err(crate::Error::ExternalReferencesNotSupported(path)) => {
+                assert!(path.contains("https://example.com/schema.json"));
+            }
+            other => panic!("expected external reference error, got {other:?}"),
+        }
+
+        let external_typed = r#"{"$ref": "other#/$defs/a", "type": "string"}"#;
+        match regex_from_str(external_typed, None, None) {
+            Err(crate::Error::ExternalReferencesNotSupported(_)) => {}
+            other => panic!("expected external reference error, got {other:?}"),
+        }
+
+        let invalid = r#"{
+            "$ref": "a#b#c",
+            "properties": {"a": {"type": "string"}},
+            "type": "object"
+        }"#;
+        match regex_from_str(invalid, None, None) {
+            Err(crate::Error::InvalidReferenceFormat(path)) => {
+                assert_eq!(path.as_ref(), "a#b#c");
+            }
+            other => panic!("expected invalid reference format, got {other:?}"),
+        }
+
+        let not_a_string = r#"{"$ref": 1, "type": "string", "minLength": 1}"#;
+        match regex_from_str(not_a_string, None, None) {
+            Err(crate::Error::RefMustBeAString) => {}
+            other => panic!("expected $ref string error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_enum_compiles_to_empty_group() {
+        // Same expression as on main. Empty `enum` is not used for `$ref`
+        // contradictions; those compile to `(\b\B)` via an internal marker.
+        let regex = regex_from_str(r#"{"enum": []}"#, None, None).expect("empty enum compiles");
+        assert_eq!(regex, "()");
+
+        let nested = regex_from_str(
+            r#"{"properties":{"a":{"enum":[]}},"required":["a"]}"#,
+            None,
+            None,
+        )
+        .expect("nested empty enum compiles");
+        assert_eq!(nested, r#"\{[ ]?"a"[ ]?:[ ]?()[ ]?\}"#);
+    }
+
+    #[test]
+    fn local_ref_contradictory_property_never_matches() {
+        let schema = r##"{
+            "$defs": {
+                "target": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                    "required": ["a"]
+                }
+            },
+            "$ref": "#/$defs/target",
+            "properties": {"a": {"type": "integer"}}
+        }"##;
+        let regex = regex_from_str(schema, None, None).expect("contradictory property compiles");
+        assert_eq!(regex, r#"\{[ ]?"a"[ ]?:[ ]?(\b\B)[ ]?\}"#);
+        assert_schema_accepts(
+            schema,
+            &[],
+            &[r#"{}"#, r#"{"a":"x"}"#, r#"{"a":1}"#, r#"{"a":}"#],
+        );
+    }
+
+    #[test]
+    fn local_ref_literal_pattern_respects_target_length() {
+        // Sibling `^a` must survive the target's `minLength`. "bbc" has length 3
+        // but does not start with "a".
+        let prefixed = r##"{
+            "$defs": {"t": {"type": "string", "minLength": 3}},
+            "$ref": "#/$defs/t",
+            "pattern": "^a"
+        }"##;
+        let prefixed_regex = regex_from_str(prefixed, None, None).expect("prefix pattern compiles");
+        assert_eq!(prefixed_regex, format!(r#""a{STRING_INNER}{{2,}}""#));
+        assert_schema_accepts(
+            prefixed,
+            &[r#""abc""#, r#""aaaa""#],
+            &[r#""bbc""#, r#""ab""#, r#""a""#, "1"],
+        );
+
+        let bounded = r##"{
+            "$defs": {"t": {"type": "string", "minLength": 3, "maxLength": 4}},
+            "$ref": "#/$defs/t",
+            "pattern": "^a"
+        }"##;
+        assert_schema_accepts(
+            bounded,
+            &[r#""abc""#, r#""abcd""#],
+            &[r#""abcde""#, r#""bbc""#, r#""ab""#],
+        );
+
+        // This compiler treats an unanchored literal as the entire string body.
+        let exact = r##"{
+            "$defs": {"t": {"type": "string", "minLength": 3}},
+            "$ref": "#/$defs/t",
+            "pattern": "abc"
+        }"##;
+        let exact_regex = regex_from_str(exact, None, None).expect("exact pattern compiles");
+        assert_eq!(exact_regex, r#"("abc")"#);
+        assert_schema_accepts(exact, &[r#""abc""#], &[r#""bbc""#, r#""abcd""#, r#""ab""#]);
+
+        let too_short = r##"{
+            "$defs": {"t": {"type": "string", "minLength": 3}},
+            "$ref": "#/$defs/t",
+            "pattern": "ab"
+        }"##;
+        let too_short_regex =
+            regex_from_str(too_short, None, None).expect("short literal compiles");
+        assert_eq!(too_short_regex, r"(\b\B)");
+        assert_schema_accepts(too_short, &[], &[r#""ab""#, r#""abb""#, r#""abc""#]);
+    }
+
+    #[test]
+    fn string_length_and_pattern_without_ref_is_unchanged() {
+        let schema = r#"{"type": "string", "minLength": 3, "pattern": "^a"}"#;
+        let regex = regex_from_str(schema, None, None).expect("compiles");
+        assert_eq!(regex, format!(r#""{STRING_INNER}{{3,}}""#));
+        assert_schema_accepts(schema, &[r#""bbc""#, r#""abc""#], &[r#""bb""#]);
     }
 }

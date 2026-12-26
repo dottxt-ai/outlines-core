@@ -188,6 +188,7 @@ impl PyGuide {
 
     fn reset(&mut self) {
         self.state = self.index.get_initial_state();
+        self.state_cache.clear();
     }
 
     /// Gets the debug string representation of the guide.

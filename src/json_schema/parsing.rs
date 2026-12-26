@@ -555,22 +555,64 @@ impl<'a> Parser<'a> {
             Some(props) => self.to_regex(props)?,
         };
 
+        // Absent or `true` keeps the generic JSON string key. `false` accepts
+        // no name: the key pattern matches nothing, so only an empty object can
+        // match, and `minProperties` >= 1 matches nothing at all.
+        // Schemas that also define `properties` are compiled by `parse_properties`
+        // and do not consult `propertyNames`.
+        let key_pattern = match obj.get("propertyNames") {
+            None | Some(&Value::Bool(true)) => types::STRING.to_string(),
+            Some(&Value::Bool(false)) => r"(?:[^\s\S])".to_string(),
+            Some(schema) => self.compile_property_names_schema(schema)?,
+        };
+
         let key_value_pattern = format!(
-            "{}{1}:{1}{value_pattern}",
-            types::STRING,
-            self.whitespace_pattern,
+            "{key_pattern}{0}:{0}{value_pattern}",
+            self.whitespace_pattern
         );
         let key_value_successor_pattern =
-            format!("{0},{0}{key_value_pattern}", self.whitespace_pattern,);
+            format!("{0},{0}{key_value_pattern}", self.whitespace_pattern);
         let multiple_key_value_pattern =
             format!("({key_value_pattern}({key_value_successor_pattern}){{0,}}){allow_empty}");
 
-        let res = format!(
-            r"\{{{0}{1}{0}\}}",
-            self.whitespace_pattern, multiple_key_value_pattern
-        );
+        Ok(format!(
+            r"\{{{0}{multiple_key_value_pattern}{0}\}}",
+            self.whitespace_pattern
+        ))
+    }
 
-        Ok(res)
+    /// Compile a `propertyNames` subschema into the regex for one object key.
+    ///
+    /// The name is always a JSON string, and a compiled string schema already
+    /// includes the surrounding quotes. Boolean schemas are handled by the caller.
+    fn compile_property_names_schema(&mut self, schema: &Value) -> Result<String> {
+        if let Value::Object(map) = schema {
+            const DISPATCHED: &[&str] = &[
+                "properties",
+                "allOf",
+                "anyOf",
+                "oneOf",
+                "prefixItems",
+                "enum",
+                "const",
+                "$ref",
+                "type",
+            ];
+            const STRING_KEYWORDS: &[&str] = &["pattern", "minLength", "maxLength", "format"];
+
+            let has_dispatch = DISPATCHED.iter().any(|key| map.contains_key(*key));
+            let has_string_keyword = STRING_KEYWORDS.iter().any(|key| map.contains_key(*key));
+
+            // `pattern`, length, and `format` are compiled only for string
+            // schemas. `propertyNames` is often written without `"type"`.
+            if !has_dispatch && has_string_keyword {
+                let mut with_type = map.clone();
+                with_type.insert("type".to_string(), json!("string"));
+                return self.to_regex(&Value::Object(with_type));
+            }
+        }
+
+        self.to_regex(schema)
     }
 
     fn parse_array_type(&mut self, obj: &serde_json::Map<String, Value>) -> Result<String> {

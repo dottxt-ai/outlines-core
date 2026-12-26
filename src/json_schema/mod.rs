@@ -27,6 +27,8 @@
 //!     - Lists the properties that must be present.
 //! - `additionalProperties`
 //!     - Specifies whether additional properties are allowed or defines their schema.
+//! - `propertyNames`
+//!     - Schema that every property name must validate against, for objects without `properties`.
 //! - `minProperties`
 //!     - Minimum number of properties required.
 //! - `maxProperties`
@@ -229,6 +231,19 @@ mod tests {
                 "Value should NOT match, but does for: {value}, re:\n{re}"
             );
             assert_ne!(matched.range(), 0..value.len());
+        }
+    }
+
+    fn assert_schema(schema: &str, accept: &[&str], reject: &[&str]) {
+        let regex = regex_from_str(schema, None, None)
+            .unwrap_or_else(|err| panic!("To regex failed: {err:?}\nschema: {schema}"));
+        let re = Regex::new(&regex)
+            .unwrap_or_else(|err| panic!("Regex failed to compile: {err}\n{regex}"));
+        for value in accept {
+            should_match(&re, value);
+        }
+        for value in reject {
+            should_not_match(&re, value);
         }
     }
 
@@ -1656,5 +1671,403 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn property_names_pattern_with_additional_properties() {
+        // Issue #300: keys must match propertyNames and values must match
+        // additionalProperties. A pattern-only name schema is a string schema.
+        let schema = r#"{
+            "type": "object",
+            "propertyNames": {"pattern": "^[a-z]+$"},
+            "additionalProperties": {"type": "string"}
+        }"#;
+        let with_explicit_type = r#"{
+            "type": "object",
+            "propertyNames": {"type": "string", "pattern": "^[a-z]+$"},
+            "additionalProperties": {"type": "string"}
+        }"#;
+        assert_eq!(
+            regex_from_str(schema, None, None).expect("To regex failed"),
+            regex_from_str(with_explicit_type, None, None).expect("To regex failed")
+        );
+
+        assert_schema(
+            schema,
+            &[
+                r#"{"team":"blue"}"#,
+                r#"{"team":"5"}"#,
+                r#"{}"#,
+                r#"{ }"#,
+                r#"{"team":"blue","color":"red"}"#,
+                r#"{"alpha":"a","beta":"b","gamma":"c"}"#,
+                r#"{ "team" : "blue" , "color" : "red" }"#,
+            ],
+            &[
+                r#"{"TEAM":"blue"}"#,
+                r#"{"team":5}"#,
+                r#"{"team":true}"#,
+                r#"{"team":null}"#,
+                r#"{"team":"blue","TEAM":"red"}"#,
+                r#"{"TEAM":"blue","color":"red"}"#,
+                r#"{"color":"red","Team":"blue"}"#,
+                r#"{"team1":"blue"}"#,
+                r#"{"":"blue"}"#,
+                r#"{"team":"blue",}"#,
+                "[]",
+                r#""team""#,
+            ],
+        );
+    }
+
+    #[test]
+    fn property_names_default_whitespace() {
+        let schema = r#"{
+            "type": "object",
+            "propertyNames": {"pattern": "^[a-z]+$"},
+            "additionalProperties": {"type": "string"}
+        }"#;
+        assert_schema(
+            schema,
+            &[
+                r#"{"team":"blue"}"#,
+                r#"{ "team":"blue"}"#,
+                r#"{"team" :"blue"}"#,
+                r#"{"team": "blue"}"#,
+                r#"{"team":"blue" }"#,
+                r#"{ "team" : "blue" }"#,
+                r#"{ "team" : "blue" , "color" : "red" }"#,
+            ],
+            &[
+                r#"{  "team":"blue"}"#,
+                r#"{"team"  :"blue"}"#,
+                r#"{"team":  "blue"}"#,
+                r#"{"team":"blue"  }"#,
+                "{\n\"team\":\"blue\"}",
+                "{\t\"team\":\"blue\"}",
+                r#"{"team":"blue",  "color":"red"}"#,
+                r#"{"team":"blue" ,  "color":"red"}"#,
+            ],
+        );
+    }
+
+    #[test]
+    fn property_names_enum() {
+        let schema = r#"{
+            "type": "object",
+            "propertyNames": {"enum": ["team", "color"]},
+            "additionalProperties": {"type": "string"}
+        }"#;
+        assert_schema(
+            schema,
+            &[
+                r#"{}"#,
+                r#"{ }"#,
+                r#"{"team":"blue"}"#,
+                r#"{"color":"red"}"#,
+                r#"{"team":"blue","color":"red"}"#,
+                r#"{ "color" : "red" }"#,
+            ],
+            &[
+                r#"{"TEAM":"blue"}"#,
+                r#"{"other":"blue"}"#,
+                r#"{"team":5}"#,
+                r#"{"team":"blue","size":"l"}"#,
+                r#"{"color":"red","team":1}"#,
+            ],
+        );
+    }
+
+    #[test]
+    fn property_names_min_length_max_length() {
+        let schema = r#"{
+            "type": "object",
+            "propertyNames": {"minLength": 2, "maxLength": 4},
+            "additionalProperties": {"type": "string"}
+        }"#;
+        let with_explicit_type = r#"{
+            "type": "object",
+            "propertyNames": {"type": "string", "minLength": 2, "maxLength": 4},
+            "additionalProperties": {"type": "string"}
+        }"#;
+        assert_eq!(
+            regex_from_str(schema, None, None).expect("To regex failed"),
+            regex_from_str(with_explicit_type, None, None).expect("To regex failed")
+        );
+
+        assert_schema(
+            schema,
+            &[
+                r#"{}"#,
+                r#"{"ab":"x"}"#,
+                r#"{"abc":"x"}"#,
+                r#"{"team":"blue"}"#,
+                r#"{"ab":"x","team":"y"}"#,
+                r#"{ "cd" : "z" }"#,
+            ],
+            &[
+                r#"{"a":"x"}"#,
+                r#"{"":"x"}"#,
+                r#"{"teams":"x"}"#,
+                r#"{"toolong":"x"}"#,
+                r#"{"ab":1}"#,
+                r#"{"ab":"x","teams":"y"}"#,
+            ],
+        );
+
+        assert_schema(
+            r#"{
+                "type": "object",
+                "propertyNames": {"minLength": 3},
+                "additionalProperties": {"type": "string"}
+            }"#,
+            &[r#"{}"#, r#"{"abc":"x"}"#, r#"{"team":"blue"}"#],
+            &[r#"{"ab":"x"}"#, r#"{"":"x"}"#],
+        );
+        assert_schema(
+            r#"{
+                "type": "object",
+                "propertyNames": {"maxLength": 2},
+                "additionalProperties": {"type": "string"}
+            }"#,
+            &[r#"{}"#, r#"{"":"x"}"#, r#"{"a":"x"}"#, r#"{"ab":"x"}"#],
+            &[r#"{"abc":"x"}"#, r#"{"ab":true}"#],
+        );
+    }
+
+    #[test]
+    fn property_names_type_string() {
+        let base = r#"{
+            "type": "object",
+            "additionalProperties": {"type": "string"}
+        }"#;
+        let typed = r#"{
+            "type": "object",
+            "propertyNames": {"type": "string"},
+            "additionalProperties": {"type": "string"}
+        }"#;
+        assert_eq!(
+            regex_from_str(base, None, None).expect("To regex failed"),
+            regex_from_str(typed, None, None).expect("To regex failed")
+        );
+        assert_schema(
+            typed,
+            &[
+                r#"{}"#,
+                r#"{"team":"blue"}"#,
+                r#"{"TEAM":"blue"}"#,
+                r#"{"a":"b","c":"d"}"#,
+                r#"{ "Any Key" : "value" }"#,
+            ],
+            &[r#"{"team":5}"#, r#"{"team":true}"#, r#"{"TEAM":1}"#, "[]"],
+        );
+    }
+
+    #[test]
+    fn property_names_true_preserves_string_keys() {
+        let base = r#"{
+            "type": "object",
+            "additionalProperties": {"type": "string"}
+        }"#;
+        let truthy = r#"{
+            "type": "object",
+            "propertyNames": true,
+            "additionalProperties": {"type": "string"}
+        }"#;
+        assert_eq!(
+            regex_from_str(base, None, None).expect("To regex failed"),
+            regex_from_str(truthy, None, None).expect("To regex failed")
+        );
+        assert_schema(
+            truthy,
+            &[
+                r#"{}"#,
+                r#"{"team":"blue"}"#,
+                r#"{"TEAM":"blue"}"#,
+                r#"{"a":"b","c":"d"}"#,
+            ],
+            &[r#"{"team":5}"#, r#"{"TEAM":1}"#],
+        );
+    }
+
+    #[test]
+    fn property_names_false_allows_only_empty_object() {
+        let schema = r#"{
+            "type": "object",
+            "propertyNames": false,
+            "additionalProperties": {"type": "string"}
+        }"#;
+        assert_schema(
+            schema,
+            &[r#"{}"#, r#"{ }"#, r#"{  }"#],
+            &[
+                r#"{"team":"blue"}"#,
+                r#"{"a":"b"}"#,
+                r#"{ "a" : "b" }"#,
+                r#"{"a":"b","c":"d"}"#,
+                r#"{   }"#,
+                "[]",
+                "null",
+            ],
+        );
+
+        // Explicit minProperties: 0 still allows only the empty object.
+        assert_schema(
+            r#"{
+                "type": "object",
+                "propertyNames": false,
+                "minProperties": 0
+            }"#,
+            &[r#"{}"#, r#"{ }"#],
+            &[r#"{"a":1}"#, r#"{"team":"blue"}"#],
+        );
+    }
+
+    #[test]
+    fn property_names_nested_in_additional_properties() {
+        let schema = r#"{
+            "type": "object",
+            "additionalProperties": {
+                "type": "object",
+                "propertyNames": {"pattern": "^[a-z]+$"},
+                "additionalProperties": {"type": "string"}
+            }
+        }"#;
+        assert_schema(
+            schema,
+            &[
+                r#"{}"#,
+                r#"{"outer":{"team":"blue"}}"#,
+                r#"{"OUTER":{"team":"blue"}}"#,
+                r#"{"outer":{}}"#,
+                r#"{ "Label" : { "team" : "blue" } }"#,
+                r#"{"outer":{"team":"blue"},"other":{"color":"red"}}"#,
+            ],
+            &[
+                r#"{"outer":{"TEAM":"blue"}}"#,
+                r#"{"outer":{"team":5}}"#,
+                r#"{"outer":"blue"}"#,
+                r#"{"outer":{"team":"blue","X":"y"}}"#,
+                r#"{"outer":{"team":"blue","color":1}}"#,
+                r#"{"OK":{"team":"blue","NO":"x"}}"#,
+            ],
+        );
+    }
+
+    #[test]
+    fn property_names_with_min_and_max_properties() {
+        assert_schema(
+            r#"{
+                "type": "object",
+                "propertyNames": {"pattern": "^[a-z]+$"},
+                "additionalProperties": {"type": "string"},
+                "minProperties": 1,
+                "maxProperties": 2
+            }"#,
+            &[
+                r#"{"team":"blue"}"#,
+                r#"{"team":"blue","color":"red"}"#,
+                r#"{ "team" : "blue" }"#,
+                // Object compilation does not enforce maxProperties above 0.
+                r#"{"team":"blue","color":"red","size":"l"}"#,
+            ],
+            &[
+                r#"{}"#,
+                r#"{ }"#,
+                r#"{"TEAM":"blue"}"#,
+                r#"{"team":5}"#,
+                r#"{"team":"blue","COLOR":"red"}"#,
+            ],
+        );
+
+        assert_schema(
+            r#"{
+                "type": "object",
+                "propertyNames": {"pattern": "^[a-z]+$"},
+                "additionalProperties": {"type": "string"},
+                "minProperties": 2
+            }"#,
+            &[
+                r#"{"team":"blue","color":"red"}"#,
+                r#"{"a":"b","c":"d","e":"f"}"#,
+                // minProperties above 1 only rules out the empty object.
+                r#"{"team":"blue"}"#,
+            ],
+            &[
+                r#"{}"#,
+                r#"{"TEAM":"blue","color":"red"}"#,
+                r#"{"team":"blue","color":5}"#,
+            ],
+        );
+
+        assert_schema(
+            r#"{
+                "type": "object",
+                "propertyNames": {"pattern": "^[a-z]+$"},
+                "additionalProperties": {"type": "integer"},
+                "maxProperties": 1
+            }"#,
+            &[
+                r#"{}"#,
+                r#"{"team":1}"#,
+                r#"{ "ab" : 2 }"#,
+                r#"{"team":1,"color":2}"#,
+            ],
+            &[r#"{"TEAM":1}"#, r#"{"team":"blue"}"#],
+        );
+
+        assert_schema(
+            r#"{
+                "type": "object",
+                "propertyNames": {"pattern": "^[a-z]+$"},
+                "additionalProperties": {"type": "string"},
+                "maxProperties": 0
+            }"#,
+            &[r#"{}"#, r#"{ }"#],
+            &[r#"{"team":"blue"}"#, r#"{"a":"b"}"#],
+        );
+
+        // No property name is valid, and at least one property is required.
+        assert_schema(
+            r#"{
+                "type": "object",
+                "propertyNames": false,
+                "additionalProperties": {"type": "string"},
+                "minProperties": 1
+            }"#,
+            &[],
+            &[
+                r#"{}"#,
+                r#"{ }"#,
+                r#"{"team":"blue"}"#,
+                r#"{"a":"b"}"#,
+                "null",
+                "[]",
+                "",
+            ],
+        );
+
+        assert_schema(
+            r#"{
+                "type": "object",
+                "propertyNames": false,
+                "maxProperties": 2
+            }"#,
+            &[r#"{}"#, r#"{ }"#],
+            &[r#"{"a":1}"#, r#"{"a":1,"b":2}"#],
+        );
+
+        // Without propertyNames, keys stay unrestricted and minProperties: 1
+        // still rules out the empty object.
+        assert_schema(
+            r#"{
+                "type": "object",
+                "additionalProperties": {"type": "integer"},
+                "minProperties": 1,
+                "maxProperties": 1
+            }"#,
+            &[r#"{"TEAM":1}"#, r#"{ "any key" : 0 }"#],
+            &[r#"{}"#, r#"{"a":"x"}"#],
+        );
     }
 }

@@ -197,6 +197,24 @@ def test_rollback(index):
     assert guide.get_state() == first_state
 
 
+def test_reset_clears_rollback_history(index):
+    guide = Guide(index, max_rollback=3)
+    initial_state = guide.get_state()
+    guide.advance(guide.get_tokens()[-1])
+    assert guide.get_allowed_rollback() == 1
+
+    guide.reset()
+    assert guide.get_state() == initial_state
+    assert guide.get_allowed_rollback() == 0
+    with pytest.raises(ValueError, match="Cannot roll back"):
+        guide.rollback_state(1)
+
+    # rollback still works for the steps taken after the reset
+    guide.advance(guide.get_tokens()[-1])
+    guide.rollback_state(1)
+    assert guide.get_state() == initial_state
+
+
 def test_rollback_interface(index):
     guide = Guide(index, max_rollback=3)
 

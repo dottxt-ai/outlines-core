@@ -3,7 +3,7 @@
 use std::num::NonZeroU64;
 
 use regex::escape;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::json_schema::types;
 use crate::{Error, Result};
@@ -49,6 +49,18 @@ impl<'a> Parser<'a> {
     #[allow(clippy::wrong_self_convention)]
     pub fn to_regex(&mut self, json: &Value) -> Result<String> {
         match json {
+            // Contradictory `$ref` intersections. User schemas do not produce this
+            // key; a written empty `enum` still goes through `parse_enum`.
+            Value::Object(obj) if is_unsatisfiable(obj) => Ok(r"(\b\B)".to_string()),
+            // Draft 2020-12: a schema with `$ref` also applies sibling keywords.
+            // Dispatch would otherwise ignore `$ref` whenever `properties`, `allOf`,
+            // `anyOf`, `oneOf`, `prefixItems`, `enum`, or `const` is present, and
+            // `parse_ref` drops every sibling. Build the intersection first.
+            // `allOf` is not used for that intersection: this compiler concatenates
+            // `allOf` branches instead of intersecting them.
+            Value::Object(obj) if obj.contains_key("$ref") && has_validation_siblings(obj) => {
+                self.parse_ref_with_siblings(obj)
+            }
             Value::Object(obj) if obj.is_empty() => self.parse_empty_object(),
             Value::Object(obj) if obj.contains_key("properties") => self.parse_properties(obj),
             Value::Object(obj) if obj.contains_key("allOf") => self.parse_all_of(obj),
@@ -59,6 +71,14 @@ impl<'a> Parser<'a> {
             Value::Object(obj) if obj.contains_key("const") => self.parse_const(obj),
             Value::Object(obj) if obj.contains_key("$ref") => self.parse_ref(obj),
             Value::Object(obj) if obj.contains_key("type") => self.parse_type(obj),
+            // Literal `pattern` folded with length bounds. Only `$ref` intersection
+            // inserts this key, and only after removing `type`, so ordinary string
+            // schemas still take `parse_type`.
+            Value::Object(obj) if obj.contains_key(COMPILED_REGEX_KEYWORD) => obj
+                .get(COMPILED_REGEX_KEYWORD)
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .ok_or_else(|| Error::UnsupportedJsonSchema(Box::new(Value::Object(obj.clone())))),
             json => Err(Error::UnsupportedJsonSchema(Box::new(json.clone()))),
         }
     }
@@ -283,6 +303,329 @@ impl<'a> Parser<'a> {
                 let json_string = serde_json::to_string(value)?;
                 Ok(regex::escape(&json_string))
             }
+        }
+    }
+
+    /// Compile `$ref` together with sibling keywords as an intersection.
+    ///
+    /// One ref hop consumes one unit of recursion depth, matching `parse_ref`.
+    /// When the resolved target is itself a `$ref`, compiling the merged schema
+    /// follows that next hop and stops with [`Error::RefRecursionLimitReached`].
+    fn parse_ref_with_siblings(&mut self, obj: &Map<String, Value>) -> Result<String> {
+        if self.recursion_depth > self.max_recursion_depth {
+            return Err(Error::RefRecursionLimitReached(self.max_recursion_depth));
+        }
+        self.recursion_depth += 1;
+        let result = self.compose_ref_with_siblings(obj);
+        self.recursion_depth -= 1;
+        result
+    }
+
+    fn compose_ref_with_siblings(&mut self, obj: &Map<String, Value>) -> Result<String> {
+        let ref_path = obj
+            .get("$ref")
+            .and_then(Value::as_str)
+            .ok_or(Error::RefMustBeAString)?;
+        let target = Self::locate_ref(self.root, ref_path)?.clone();
+        let siblings = Value::Object(validation_siblings(obj));
+        let merged = self.intersect_values(&target, &siblings)?;
+        self.to_regex(&merged)
+    }
+
+    fn locate_ref<'b>(root: &'b Value, ref_path: &str) -> Result<&'b Value> {
+        let parts: Vec<&str> = ref_path.split('#').collect();
+        match parts.as_slice() {
+            [fragment] | ["", fragment] => {
+                let path_parts: Vec<&str> = fragment
+                    .split('/')
+                    .filter(|part| !part.is_empty())
+                    .collect();
+                Self::resolve_local_ref(root, &path_parts)
+            }
+            [base, fragment] => {
+                if let Some(id) = root.get("$id").and_then(Value::as_str) {
+                    if *base == id || base.is_empty() {
+                        let path_parts: Vec<&str> = fragment
+                            .split('/')
+                            .filter(|part| !part.is_empty())
+                            .collect();
+                        return Self::resolve_local_ref(root, &path_parts);
+                    }
+                }
+                Err(Error::ExternalReferencesNotSupported(Box::from(ref_path)))
+            }
+            _ => Err(Error::InvalidReferenceFormat(Box::from(ref_path))),
+        }
+    }
+
+    fn intersect_values(&mut self, base: &Value, overlay: &Value) -> Result<Value> {
+        match (base, overlay) {
+            (Value::Bool(false), _) | (_, Value::Bool(false)) => Ok(impossible_schema()),
+            (Value::Bool(true), other) | (other, Value::Bool(true)) => self.simplify(other),
+            (Value::Object(base_obj), Value::Object(overlay_obj)) => {
+                self.intersect_objects(base_obj, overlay_obj)
+            }
+            _ => Err(Error::UnsupportedJsonSchema(Box::new(base.clone()))),
+        }
+    }
+
+    fn simplify(&mut self, schema: &Value) -> Result<Value> {
+        match schema {
+            Value::Bool(true) => Ok(schema.clone()),
+            Value::Bool(false) => Ok(impossible_schema()),
+            Value::Object(obj) if is_unconstrained(obj) => Ok(schema.clone()),
+            Value::Object(obj) if has_array_keyword(obj, "allOf") => self.fold_all_of(obj),
+            Value::Object(obj) if has_array_keyword(obj, "anyOf") => {
+                self.distribute_one(obj, "anyOf")
+            }
+            Value::Object(obj) if has_array_keyword(obj, "oneOf") => {
+                self.distribute_one(obj, "oneOf")
+            }
+            Value::Object(obj) => Ok(reconcile(obj.clone())),
+            other => Ok(other.clone()),
+        }
+    }
+
+    fn intersect_objects(
+        &mut self,
+        base: &Map<String, Value>,
+        overlay: &Map<String, Value>,
+    ) -> Result<Value> {
+        if is_unconstrained(base) {
+            return self.simplify(&Value::Object(overlay.clone()));
+        }
+        if is_unconstrained(overlay) {
+            return self.simplify(&Value::Object(base.clone()));
+        }
+        if let (Some(base_ref), Some(overlay_ref)) = (base.get("$ref"), overlay.get("$ref")) {
+            if base_ref != overlay_ref {
+                return self.intersect_distinct_refs(base, overlay);
+            }
+        }
+        if has_array_keyword(base, "allOf") || has_array_keyword(overlay, "allOf") {
+            return self.fold_conjuncts(base, overlay);
+        }
+        if has_array_keyword(base, "anyOf") || has_array_keyword(overlay, "anyOf") {
+            return self.distribute_union(base, overlay, "anyOf");
+        }
+        if has_array_keyword(base, "oneOf") || has_array_keyword(overlay, "oneOf") {
+            return self.distribute_union(base, overlay, "oneOf");
+        }
+        self.merge_keywords(base, overlay)
+    }
+
+    /// Resolve `overlay`'s `$ref` one hop and intersect that schema with `base`.
+    ///
+    /// A schema object can hold only one `$ref`. Parallel references are reduced
+    /// here so the remaining `$ref` is followed by [`Self::parse_ref_with_siblings`].
+    fn intersect_distinct_refs(
+        &mut self,
+        base: &Map<String, Value>,
+        overlay: &Map<String, Value>,
+    ) -> Result<Value> {
+        if self.recursion_depth > self.max_recursion_depth {
+            return Err(Error::RefRecursionLimitReached(self.max_recursion_depth));
+        }
+        let ref_path = overlay
+            .get("$ref")
+            .and_then(Value::as_str)
+            .ok_or(Error::RefMustBeAString)?
+            .to_owned();
+
+        self.recursion_depth += 1;
+        let resolved = match Self::locate_ref(self.root, &ref_path) {
+            Ok(value) => value.clone(),
+            Err(err) => {
+                self.recursion_depth -= 1;
+                return Err(err);
+            }
+        };
+        let mut overlay_rest = overlay.clone();
+        overlay_rest.remove("$ref");
+        let resolved = self.intersect_values(&resolved, &Value::Object(overlay_rest));
+        let result = match resolved {
+            Ok(schema) => self.intersect_values(&Value::Object(base.clone()), &schema),
+            Err(err) => Err(err),
+        };
+        self.recursion_depth -= 1;
+        result
+    }
+
+    fn fold_all_of(&mut self, obj: &Map<String, Value>) -> Result<Value> {
+        let mut acc = Value::Bool(true);
+        for part in conjuncts(obj) {
+            acc = self.intersect_values(&acc, &part)?;
+        }
+        Ok(acc)
+    }
+
+    fn fold_conjuncts(
+        &mut self,
+        base: &Map<String, Value>,
+        overlay: &Map<String, Value>,
+    ) -> Result<Value> {
+        let mut acc = Value::Bool(true);
+        for part in conjuncts(base).into_iter().chain(conjuncts(overlay)) {
+            acc = self.intersect_values(&acc, &part)?;
+        }
+        Ok(acc)
+    }
+
+    fn distribute_one(&mut self, obj: &Map<String, Value>, keyword: &str) -> Result<Value> {
+        let branches = self.union_parts(obj, keyword)?;
+        let mut out = Map::new();
+        out.insert(keyword.to_string(), Value::Array(branches));
+        Ok(Value::Object(out))
+    }
+
+    fn distribute_union(
+        &mut self,
+        base: &Map<String, Value>,
+        overlay: &Map<String, Value>,
+        keyword: &str,
+    ) -> Result<Value> {
+        let left = self.union_parts(base, keyword)?;
+        let right = self.union_parts(overlay, keyword)?;
+        let mut combined = Vec::with_capacity(left.len().saturating_mul(right.len()));
+        for left_schema in &left {
+            for right_schema in &right {
+                combined.push(self.intersect_values(left_schema, right_schema)?);
+            }
+        }
+        let mut out = Map::new();
+        out.insert(keyword.to_string(), Value::Array(combined));
+        Ok(Value::Object(out))
+    }
+
+    fn union_parts(&mut self, obj: &Map<String, Value>, keyword: &str) -> Result<Vec<Value>> {
+        let Some(Value::Array(branches)) = obj.get(keyword) else {
+            return Ok(vec![Value::Object(obj.clone())]);
+        };
+        let branches = branches.clone();
+        let mut rest = obj.clone();
+        rest.remove(keyword);
+        let rest_schema = Value::Object(rest);
+        let mut out = Vec::with_capacity(branches.len());
+        for branch in branches {
+            out.push(self.intersect_values(&rest_schema, &branch)?);
+        }
+        Ok(out)
+    }
+
+    fn merge_keywords(
+        &mut self,
+        base: &Map<String, Value>,
+        overlay: &Map<String, Value>,
+    ) -> Result<Value> {
+        let mut out = base.clone();
+        for (key, overlay_value) in overlay {
+            if is_annotation_keyword(key) {
+                continue;
+            }
+            if key == "$ref" {
+                match out.get("$ref") {
+                    Some(existing) if existing == overlay_value => {}
+                    Some(_) => {
+                        // Distinct `$ref`s are reduced in `intersect_objects`.
+                    }
+                    None => {
+                        out.insert(key.clone(), overlay_value.clone());
+                    }
+                }
+                continue;
+            }
+            if let Some(existing) = out.get(key).cloned() {
+                match self.merge_keyword(key, &existing, overlay_value)? {
+                    KeywordMerge::Value(value) => {
+                        out.insert(key.clone(), value);
+                    }
+                    KeywordMerge::Impossible => return Ok(impossible_schema()),
+                }
+            } else {
+                out.insert(key.clone(), overlay_value.clone());
+            }
+        }
+        Ok(reconcile(out))
+    }
+
+    fn merge_keyword(&mut self, key: &str, base: &Value, overlay: &Value) -> Result<KeywordMerge> {
+        match key {
+            "properties" => Ok(KeywordMerge::Value(self.merge_properties(base, overlay)?)),
+            "required" => Ok(KeywordMerge::Value(union_string_arrays(base, overlay))),
+            "additionalProperties" => Ok(KeywordMerge::Value(
+                self.merge_additional_properties(base, overlay)?,
+            )),
+            "type" => Ok(merge_types(base, overlay)),
+            "enum" => Ok(intersect_enum(base, overlay)),
+            "const" => Ok(if base == overlay {
+                KeywordMerge::Value(base.clone())
+            } else {
+                KeywordMerge::Impossible
+            }),
+            "minLength" | "minItems" | "minProperties" | "minDigits" | "minDigitsInteger"
+            | "minDigitsFraction" | "minDigitsExponent" => {
+                Ok(KeywordMerge::Value(tighter_bound(base, overlay, true)))
+            }
+            "maxLength" | "maxItems" | "maxProperties" | "maxDigits" | "maxDigitsInteger"
+            | "maxDigitsFraction" | "maxDigitsExponent" => {
+                Ok(KeywordMerge::Value(tighter_bound(base, overlay, false)))
+            }
+            "items" => Ok(KeywordMerge::Value(self.intersect_values(base, overlay)?)),
+            "prefixItems" => self.merge_prefix_items(base, overlay),
+            // The string compiler keeps a single `pattern` or `format`. Prefer the
+            // referenced schema when both sides set the same key. A sibling-only
+            // value is inserted by the caller. Length bounds still win over a
+            // non-literal pattern or a `format` inside `parse_string_type`.
+            "pattern" | "format" => Ok(KeywordMerge::Value(base.clone())),
+            _ => {
+                if base == overlay {
+                    Ok(KeywordMerge::Value(base.clone()))
+                } else if base.is_object() && overlay.is_object() {
+                    Ok(KeywordMerge::Value(self.intersect_values(base, overlay)?))
+                } else {
+                    Ok(KeywordMerge::Value(overlay.clone()))
+                }
+            }
+        }
+    }
+
+    fn merge_properties(&mut self, base: &Value, overlay: &Value) -> Result<Value> {
+        let Some(base_obj) = base.as_object() else {
+            return Ok(overlay.clone());
+        };
+        let Some(overlay_obj) = overlay.as_object() else {
+            return Ok(base.clone());
+        };
+        let mut out = base_obj.clone();
+        for (name, schema) in overlay_obj {
+            if let Some(existing) = out.get(name).cloned() {
+                out.insert(name.clone(), self.intersect_values(&existing, schema)?);
+            } else {
+                out.insert(name.clone(), schema.clone());
+            }
+        }
+        Ok(Value::Object(out))
+    }
+
+    fn merge_additional_properties(&mut self, base: &Value, overlay: &Value) -> Result<Value> {
+        match (base, overlay) {
+            (Value::Bool(false), _) | (_, Value::Bool(false)) => Ok(Value::Bool(false)),
+            (Value::Bool(true), other) | (other, Value::Bool(true)) => Ok(other.clone()),
+            _ => self.intersect_values(base, overlay),
+        }
+    }
+
+    fn merge_prefix_items(&mut self, base: &Value, overlay: &Value) -> Result<KeywordMerge> {
+        match (base.as_array(), overlay.as_array()) {
+            (Some(base_items), Some(overlay_items)) if base_items.len() == overlay_items.len() => {
+                let mut merged = Vec::with_capacity(base_items.len());
+                for (left, right) in base_items.iter().zip(overlay_items.iter()) {
+                    merged.push(self.intersect_values(left, right)?);
+                }
+                Ok(KeywordMerge::Value(Value::Array(merged)))
+            }
+            (Some(_), Some(_)) => Ok(KeywordMerge::Impossible),
+            _ => Ok(KeywordMerge::Value(overlay.clone())),
         }
     }
 
@@ -670,4 +1013,422 @@ impl<'a> Parser<'a> {
             }
         }
     }
+}
+
+const UNSATISFIABLE_KEYWORD: &str = "x-outlines-internal-unsatisfiable";
+const COMPILED_REGEX_KEYWORD: &str = "x-outlines-internal-regex";
+
+const ANNOTATION_KEYWORDS: &[&str] = &[
+    "$anchor",
+    "$comment",
+    "$defs",
+    "$dynamicAnchor",
+    "$id",
+    "$schema",
+    "default",
+    "definitions",
+    "deprecated",
+    "description",
+    "examples",
+    "readOnly",
+    "title",
+    "writeOnly",
+];
+
+const TYPE_ORDER: &[&str] = &[
+    "string", "number", "integer", "boolean", "null", "array", "object",
+];
+
+enum KeywordMerge {
+    Value(Value),
+    Impossible,
+}
+
+fn impossible_schema() -> Value {
+    let mut obj = Map::new();
+    obj.insert(UNSATISFIABLE_KEYWORD.to_string(), Value::Bool(true));
+    Value::Object(obj)
+}
+
+fn is_unsatisfiable(obj: &Map<String, Value>) -> bool {
+    obj.get(UNSATISFIABLE_KEYWORD) == Some(&Value::Bool(true))
+}
+
+fn is_annotation_keyword(key: &str) -> bool {
+    ANNOTATION_KEYWORDS.contains(&key)
+}
+
+fn has_validation_siblings(obj: &Map<String, Value>) -> bool {
+    obj.keys()
+        .any(|key| key != "$ref" && !is_annotation_keyword(key))
+}
+
+fn is_unconstrained(obj: &Map<String, Value>) -> bool {
+    obj.keys().all(|key| is_annotation_keyword(key))
+}
+
+fn has_array_keyword(obj: &Map<String, Value>, key: &str) -> bool {
+    matches!(obj.get(key), Some(Value::Array(_)))
+}
+
+fn validation_siblings(obj: &Map<String, Value>) -> Map<String, Value> {
+    obj.iter()
+        .filter(|(key, _)| key.as_str() != "$ref" && !is_annotation_keyword(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+fn conjuncts(obj: &Map<String, Value>) -> Vec<Value> {
+    let mut rest = obj.clone();
+    let all_of = rest.remove("allOf");
+    let mut parts = Vec::new();
+    if !is_unconstrained(&rest) {
+        parts.push(Value::Object(rest));
+    }
+    if let Some(Value::Array(branches)) = all_of {
+        parts.extend(branches);
+    }
+    if parts.is_empty() {
+        parts.push(Value::Object(Map::new()));
+    }
+    parts
+}
+
+fn union_string_arrays(base: &Value, overlay: &Value) -> Value {
+    let mut out = Vec::new();
+    for source in [base, overlay] {
+        let Some(items) = source.as_array() else {
+            continue;
+        };
+        for item in items {
+            let Some(text) = item.as_str() else {
+                continue;
+            };
+            if !out.iter().any(|existing: &String| existing == text) {
+                out.push(text.to_string());
+            }
+        }
+    }
+    Value::Array(out.into_iter().map(Value::String).collect())
+}
+
+fn tighter_bound(base: &Value, overlay: &Value, lower: bool) -> Value {
+    match (base.as_u64(), overlay.as_u64()) {
+        (Some(base_bound), Some(overlay_bound)) => {
+            let bound = if lower {
+                base_bound.max(overlay_bound)
+            } else {
+                base_bound.min(overlay_bound)
+            };
+            Value::from(bound)
+        }
+        _ => overlay.clone(),
+    }
+}
+
+fn parse_type_list(value: &Value) -> Option<Vec<String>> {
+    match value {
+        Value::String(instance_type) => Some(vec![instance_type.clone()]),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_string))
+            .collect(),
+        _ => None,
+    }
+}
+
+fn expand_types(types: &[String]) -> Vec<String> {
+    let mut expanded = types.to_vec();
+    if expanded.iter().any(|name| name == "number")
+        && !expanded.iter().any(|name| name == "integer")
+    {
+        expanded.push("integer".to_string());
+    }
+    expanded
+}
+
+fn merge_types(base: &Value, overlay: &Value) -> KeywordMerge {
+    let Some(base_types) = parse_type_list(base) else {
+        return KeywordMerge::Value(overlay.clone());
+    };
+    let Some(overlay_types) = parse_type_list(overlay) else {
+        return KeywordMerge::Value(base.clone());
+    };
+    let base_types = expand_types(&base_types);
+    let overlay_types = expand_types(&overlay_types);
+    let mut intersection: Vec<&str> = TYPE_ORDER
+        .iter()
+        .copied()
+        .filter(|name| {
+            base_types.iter().any(|base_name| base_name == name)
+                && overlay_types
+                    .iter()
+                    .any(|overlay_name| overlay_name == name)
+        })
+        .collect();
+    if intersection.contains(&"number") {
+        intersection.retain(|name| *name != "integer");
+    }
+    match intersection.len() {
+        0 => KeywordMerge::Impossible,
+        1 => KeywordMerge::Value(Value::String(intersection[0].to_string())),
+        _ => KeywordMerge::Value(Value::Array(
+            intersection
+                .into_iter()
+                .map(|name| Value::String(name.to_string()))
+                .collect(),
+        )),
+    }
+}
+
+fn intersect_enum(base: &Value, overlay: &Value) -> KeywordMerge {
+    match (base.as_array(), overlay.as_array()) {
+        (Some(base_items), Some(overlay_items)) => {
+            let filtered: Vec<Value> = base_items
+                .iter()
+                .filter(|item| overlay_items.contains(item))
+                .cloned()
+                .collect();
+            if filtered.is_empty() {
+                KeywordMerge::Impossible
+            } else {
+                KeywordMerge::Value(Value::Array(filtered))
+            }
+        }
+        _ => KeywordMerge::Value(overlay.clone()),
+    }
+}
+
+fn value_matches_type(value: &Value, name: &str) -> bool {
+    match name {
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => value
+            .as_f64()
+            .is_some_and(|number| number.is_finite() && number.fract() == 0.0),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        _ => true,
+    }
+}
+
+fn value_matches_types(value: &Value, type_value: &Value) -> bool {
+    let Some(types) = parse_type_list(type_value) else {
+        return true;
+    };
+    types.iter().any(|name| value_matches_type(value, name))
+}
+
+fn enum_value_rejected(obj: &Map<String, Value>, value: &Value) -> bool {
+    if let Some(type_value) = obj.get("type") {
+        if !value_matches_types(value, type_value) {
+            return true;
+        }
+    }
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    let len = text.chars().count() as u64;
+    if let Some(min_length) = obj.get("minLength").and_then(Value::as_u64) {
+        if len < min_length {
+            return true;
+        }
+    }
+    if let Some(max_length) = obj.get("maxLength").and_then(Value::as_u64) {
+        if len > max_length {
+            return true;
+        }
+    }
+    false
+}
+
+/// Apply constraints the compiler would otherwise drop because only one keyword
+/// is dispatched (`enum` wins over `type` / lengths; `additionalProperties:
+/// false` is not a schema the object compiler can compile on its own).
+fn reconcile(mut obj: Map<String, Value>) -> Value {
+    if let Some(const_value) = obj.get("const").cloned() {
+        if enum_value_rejected(&obj, &const_value) {
+            return impossible_schema();
+        }
+        if let Some(items) = obj.get("enum").and_then(Value::as_array) {
+            if !items.iter().any(|item| item == &const_value) {
+                return impossible_schema();
+            }
+            obj.insert("enum".to_string(), Value::Array(vec![const_value]));
+            obj.remove("const");
+        }
+    }
+    if let Some(items) = obj.get("enum").and_then(Value::as_array).cloned() {
+        let filtered: Vec<Value> = items
+            .into_iter()
+            .filter(|item| !enum_value_rejected(&obj, item))
+            .collect();
+        if filtered.is_empty() {
+            return impossible_schema();
+        }
+        obj.insert("enum".to_string(), Value::Array(filtered));
+    }
+    // `additionalProperties: false` with no declared properties is an empty object.
+    // The object compiler treats boolean `false` as a nested schema and rejects it.
+    if obj.get("additionalProperties") == Some(&Value::Bool(false))
+        && !obj.contains_key("properties")
+    {
+        obj.insert("properties".to_string(), Value::Object(Map::new()));
+        obj.remove("additionalProperties");
+    }
+    if let Some(folded) = fold_literal_pattern_into_length(&obj) {
+        return folded;
+    }
+    Value::Object(obj)
+}
+
+/// Fold a literal `pattern` into `minLength` / `maxLength` on a `$ref` intersection.
+///
+/// `parse_string_type` emits length bounds and ignores `pattern` and `format`.
+/// Changing that order would change schemas that do not use `$ref`. A literal can
+/// be combined with the bounds in this compiler's own reading: `^lit$` and an
+/// unanchored literal are the whole string, and `^lit` is a prefix. Any other
+/// pattern, and every `format`, is left for `parse_string_type`.
+fn fold_literal_pattern_into_length(obj: &Map<String, Value>) -> Option<Value> {
+    if obj.get("type").and_then(Value::as_str) != Some("string") {
+        return None;
+    }
+    if [
+        "$ref",
+        "properties",
+        "allOf",
+        "anyOf",
+        "oneOf",
+        "prefixItems",
+        "enum",
+        "const",
+    ]
+    .iter()
+    .any(|key| obj.contains_key(*key))
+    {
+        return None;
+    }
+    let pattern = obj.get("pattern").and_then(Value::as_str)?;
+    let bounds = string_length_bounds(obj)?;
+    let kind = anchored_literal(pattern)?;
+    Some(compile_literal_length(obj, &kind, bounds))
+}
+
+struct LengthBounds {
+    min: u64,
+    max: Option<u64>,
+}
+
+fn string_length_bounds(obj: &Map<String, Value>) -> Option<LengthBounds> {
+    if !obj.contains_key("minLength") && !obj.contains_key("maxLength") {
+        return None;
+    }
+    let min = match obj.get("minLength") {
+        Some(value) => value.as_u64()?,
+        None => 0,
+    };
+    let max = match obj.get("maxLength") {
+        Some(value) => Some(value.as_u64()?),
+        None => None,
+    };
+    // `min > max` is `MaxBoundError` in `parse_string_type`. Leave the keys.
+    if max.is_some_and(|max| max < min) {
+        return None;
+    }
+    Some(LengthBounds { min, max })
+}
+
+enum AnchoredLiteral<'a> {
+    Exact(&'a str),
+    Prefix(&'a str),
+}
+
+fn anchored_literal(pattern: &str) -> Option<AnchoredLiteral<'_>> {
+    let (anchored_start, rest) = match pattern.strip_prefix('^') {
+        Some(rest) => (true, rest),
+        None => (false, pattern),
+    };
+    let (anchored_end, body) = match rest.strip_suffix('$') {
+        Some(body) => (true, body),
+        None => (false, rest),
+    };
+    // `parse_string_type` only strips anchors when both are present, so a
+    // trailing `$` on its own is not a literal suffix.
+    if anchored_end && !anchored_start {
+        return None;
+    }
+    if !is_embedded_literal(body) {
+        return None;
+    }
+    if anchored_start && !anchored_end {
+        Some(AnchoredLiteral::Prefix(body))
+    } else {
+        Some(AnchoredLiteral::Exact(body))
+    }
+}
+
+fn is_regex_metachar(ch: char) -> bool {
+    matches!(
+        ch,
+        '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
+    )
+}
+
+fn is_embedded_literal(text: &str) -> bool {
+    text.chars()
+        .all(|ch| (ch.is_ascii_graphic() || ch == ' ') && ch != '"' && !is_regex_metachar(ch))
+}
+
+fn compile_literal_length(
+    obj: &Map<String, Value>,
+    kind: &AnchoredLiteral<'_>,
+    bounds: LengthBounds,
+) -> Value {
+    match literal_length_regex(kind, bounds) {
+        Some(regex) => schema_with_compiled_regex(obj, regex),
+        None => impossible_schema(),
+    }
+}
+
+fn literal_length_regex(kind: &AnchoredLiteral<'_>, bounds: LengthBounds) -> Option<String> {
+    let literal = match kind {
+        AnchoredLiteral::Exact(text) | AnchoredLiteral::Prefix(text) => text,
+    };
+    let len = u64::try_from(literal.chars().count()).unwrap_or(u64::MAX);
+    if bounds.max.is_some_and(|max| len > max) {
+        return None;
+    }
+    let escaped = escape(literal);
+    match kind {
+        AnchoredLiteral::Exact(_) => {
+            if len < bounds.min {
+                None
+            } else {
+                Some(format!(r#"("{escaped}")"#))
+            }
+        }
+        AnchoredLiteral::Prefix(_) => {
+            let min_rest = bounds.min.saturating_sub(len);
+            let max_rest = bounds.max.map(|max| max - len);
+            if min_rest == 0 && max_rest == Some(0) {
+                return Some(format!(r#"("{escaped}")"#));
+            }
+            let quantifier = match max_rest {
+                Some(max) => format!("{{{},{}}}", min_rest, max),
+                None => format!("{{{},}}", min_rest),
+            };
+            Some(format!(r#""{escaped}{}{quantifier}""#, types::STRING_INNER))
+        }
+    }
+}
+
+fn schema_with_compiled_regex(obj: &Map<String, Value>, regex: String) -> Value {
+    let mut out = obj.clone();
+    for key in ["type", "minLength", "maxLength", "pattern", "format"] {
+        out.remove(key);
+    }
+    out.insert(COMPILED_REGEX_KEYWORD.to_string(), Value::String(regex));
+    Value::Object(out)
 }

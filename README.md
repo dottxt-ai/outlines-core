@@ -43,7 +43,7 @@ let schema = r#"{
 }"#;
 
 // Generate a regular expression from it
-let regex = json_schema::regex_from_str(&schema, None)?;
+let regex = json_schema::regex_from_str(&schema, None, None)?;
 
 // Create `Vocabulary` from pretrained large language model (but manually is also possible)
 let vocabulary = Vocabulary::from_pretrained("openai-community/gpt2", None)?;

@@ -43,6 +43,8 @@ pub enum Error {
     OneOfMustBeAnArray,
     #[error("'prefixItems' must be an array")]
     PrefixItemsMustBeAnArray,
+    #[error("No array length satisfies minItems and the allowed items")]
+    UnsatisfiableArrayBounds,
     #[error("Unsupported data type in enum: {0}")]
     UnsupportedEnumDataType(Box<serde_json::Value>),
     #[error("'enum' must be an array")]

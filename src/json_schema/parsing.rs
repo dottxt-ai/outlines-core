@@ -215,19 +215,109 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_prefix_items(&mut self, obj: &serde_json::Map<String, Value>) -> Result<String> {
-        match obj.get("prefixItems") {
-            Some(Value::Array(prefix_items)) => {
-                let element_patterns: Result<Vec<String>> =
-                    prefix_items.iter().map(|t| self.to_regex(t)).collect();
+        let Some(Value::Array(prefix)) = obj.get("prefixItems") else {
+            return Err(Error::PrefixItemsMustBeAnArray);
+        };
+        if prefix.is_empty() {
+            return Err(Error::UnsupportedJsonSchema(Box::new(Value::Object(
+                obj.clone(),
+            ))));
+        }
+        // JSON Schema integer keywords also accept whole numbers such as 1.0.
+        let bound = |value: &Value| {
+            value.as_u64().or_else(|| {
+                value
+                    .as_f64()
+                    .filter(|x| *x >= 0.0 && x.fract() == 0.0)
+                    .map(|x| x as u64)
+            })
+        };
+        let min = obj.get("minItems").and_then(bound).unwrap_or(0);
+        let mut max = obj.get("maxItems").and_then(bound);
+        let items = obj.get("items");
+        // A false schema forbids that position and every longer array.
+        let limit = prefix
+            .iter()
+            .position(|item| item == false)
+            .or_else(|| (items == Some(&Value::Bool(false))).then_some(prefix.len()));
+        if let Some(limit) = limit {
+            max = Some(max.unwrap_or(u64::MAX).min(limit as u64));
+        }
+        if max.is_some_and(|max| min > max) {
+            return Err(Error::UnsatisfiableArrayBounds);
+        }
 
-                let element_patterns = element_patterns?;
-
-                let comma_split_pattern = format!("{0},{0}", self.whitespace_pattern);
-                let tuple_inner = element_patterns.join(&comma_split_pattern);
-
-                Ok(format!(r"\[{0}{tuple_inner}{0}\]", self.whitespace_pattern))
+        let ws = self.whitespace_pattern;
+        let mut pattern = format!(r"\[{ws}");
+        let mut optional = Vec::new();
+        for (i, schema) in prefix.iter().enumerate() {
+            if max == Some(i as u64) {
+                break;
             }
-            _ => Err(Error::PrefixItemsMustBeAnArray),
+            let item = match schema {
+                Value::Bool(true) => self.unconstrained_array_item(obj)?,
+                _ => self.to_regex(schema)?,
+            };
+            let part = if i == 0 {
+                format!("(?:{item})")
+            } else {
+                format!("{ws},{ws}(?:{item})")
+            };
+            if (i as u64) < min {
+                pattern.push_str(&part);
+            } else {
+                optional.push(part);
+            }
+        }
+
+        let len = prefix.len() as u64;
+        if max.is_none_or(|max| max > len) {
+            let tail = match items {
+                None | Some(Value::Bool(true)) => self.unconstrained_array_item(obj)?,
+                Some(schema) => self.to_regex(schema)?,
+            };
+            let lower = min.saturating_sub(len);
+            let upper = max.map(|max| max - len);
+            // Python re reserves u32::MAX as its unbounded repetition sentinel.
+            if lower >= u64::from(u32::MAX) || upper.is_some_and(|n| n >= u64::from(u32::MAX)) {
+                return Err(Error::UnsupportedNumericBound(Box::from(
+                    "array repetition count",
+                )));
+            }
+            let upper = upper.map(|n| n.to_string()).unwrap_or_default();
+            // Extra items can only follow the complete prefix.
+            let last = optional.last_mut().unwrap_or(&mut pattern);
+            last.push_str(&format!("({ws},{ws}({tail})){{{lower},{upper}}}"));
+        }
+        if !optional.is_empty() {
+            pattern.push_str(&format!("(?:{})?", Self::nonempty_prefix(&optional)));
+        }
+        Ok(format!(r"{pattern}{ws}\]"))
+    }
+
+    // Split by regex size, not item count. This keeps nesting shallow for long
+    // tuples and avoids duplicating a large nested schema at each level.
+    fn nonempty_prefix(parts: &[String]) -> String {
+        let mut remaining = parts.iter().map(String::len).sum::<usize>().div_ceil(2);
+        let pivot = parts
+            .iter()
+            .position(|part| {
+                remaining = remaining.saturating_sub(part.len());
+                remaining == 0
+            })
+            .expect("nonempty prefix");
+        let (before, rest) = parts.split_at(pivot);
+        // Either stop before the pivot, or include everything through it and
+        // optionally take a prefix of the remaining items.
+        let mut pattern = before.concat();
+        pattern.push_str(&rest[0]);
+        if rest.len() > 1 {
+            pattern.push_str(&format!("(?:{})?", Self::nonempty_prefix(&rest[1..])));
+        }
+        if before.is_empty() {
+            pattern
+        } else {
+            format!("(?:{}|{pattern})", Self::nonempty_prefix(before))
         }
     }
 
@@ -590,39 +680,34 @@ impl<'a> Parser<'a> {
             ""
         };
 
-        if let Some(items) = obj.get("items") {
-            let items_regex = self.to_regex(items)?;
-            Ok(format!(
-                r"\[{0}(({1})(,{0}({1})){2}){3}{0}\]",
-                self.whitespace_pattern, items_regex, num_repeats, allow_empty
-            ))
-        } else {
-            // parse unconstrained object case
-            let mut legal_types = vec![
-                json!({"type": "boolean"}),
-                json!({"type": "null"}),
-                json!({"type": "number"}),
-                json!({"type": "integer"}),
-                json!({"type": "string"}),
-            ];
+        let items_regex = match obj.get("items") {
+            Some(items) => self.to_regex(items)?,
+            None => self.unconstrained_array_item(obj)?,
+        };
+        Ok(format!(
+            r"\[{0}(({1})(,{0}({1})){2}){3}{0}\]",
+            self.whitespace_pattern, items_regex, num_repeats, allow_empty
+        ))
+    }
 
-            let depth = obj.get("depth").and_then(Value::as_u64).unwrap_or(2);
-            if depth > 0 {
-                legal_types.push(json!({"type": "object", "depth": depth - 1}));
-                legal_types.push(json!({"type": "array", "depth": depth - 1}));
-            }
+    fn unconstrained_array_item(&mut self, obj: &serde_json::Map<String, Value>) -> Result<String> {
+        let mut legal_types = vec![
+            json!({"type": "boolean"}),
+            json!({"type": "null"}),
+            json!({"type": "number"}),
+            json!({"type": "integer"}),
+            json!({"type": "string"}),
+        ];
 
-            let regexes: Result<Vec<String>> =
-                legal_types.iter().map(|t| self.to_regex(t)).collect();
-
-            let regexes = regexes?;
-            let regexes_joined = regexes.join("|");
-
-            Ok(format!(
-                r"\[{0}(({1})(,{0}({1})){2}){3}{0}\]",
-                self.whitespace_pattern, regexes_joined, num_repeats, allow_empty
-            ))
+        let depth = obj.get("depth").and_then(Value::as_u64).unwrap_or(2);
+        if depth > 0 {
+            legal_types.push(json!({"type": "object", "depth": depth - 1}));
+            legal_types.push(json!({"type": "array", "depth": depth - 1}));
         }
+
+        let regexes: Result<Vec<String>> = legal_types.iter().map(|t| self.to_regex(t)).collect();
+
+        Ok(regexes?.join("|"))
     }
 
     fn resolve_local_ref<'b>(schema: &'b Value, path_parts: &[&str]) -> Result<&'b Value> {

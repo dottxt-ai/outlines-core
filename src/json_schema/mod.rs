@@ -1061,9 +1061,11 @@ mod tests {
             (
                 r#"{
                     "title": "Foo",
+                    "minItems": 2,
+                    "items": false,
                     "prefixItems": [{"type": "string"}, {"type": "integer"}]
                 }"#,
-                format!(r#"\[{WHITESPACE}{STRING}{WHITESPACE},{WHITESPACE}{INTEGER}{WHITESPACE}\]"#).as_str(),
+                format!(r#"\[{WHITESPACE}(?:{STRING}){WHITESPACE},{WHITESPACE}(?:{INTEGER}){WHITESPACE}\]"#).as_str(),
                 vec![r#"["a", 1]"#],
                 vec![r#"["a", 1, 1]"#, "[]"],
             ),

@@ -628,8 +628,9 @@ impl<'a> Parser<'a> {
     fn resolve_local_ref<'b>(schema: &'b Value, path_parts: &[&str]) -> Result<&'b Value> {
         let mut current = schema;
         for &part in path_parts {
+            // RFC 6901 section 4: decode ~1 before ~0 so ~01 becomes ~1.
             current = current
-                .get(part)
+                .get(part.replace("~1", "/").replace("~0", "~"))
                 .ok_or_else(|| Error::InvalidRefecencePath(Box::from(part)))?;
         }
         Ok(current)

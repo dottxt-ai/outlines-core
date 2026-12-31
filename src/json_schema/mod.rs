@@ -915,6 +915,28 @@ mod tests {
                 vec![r#"{"user_id": 100, "name": "John", "name2": "Marc"}"#],
                 vec![r#"{"user_id": 100, "name": "John", "name2": 0}"#],
             ),
+            // Object with JSON Pointer escaped $ref (~1 -> /, ~0 -> ~, ~01 -> ~1)
+            (
+                r##"{
+                    "$defs": {
+                        "a/b": {"type": "integer"},
+                        "a~1b": {"type": "boolean"},
+                        "a~b": {"type": "string"},
+                        "~1": {"type": "boolean"},
+                        "/": {"type": "null"}
+                    },
+                    "type": "object",
+                    "properties": {
+                        "s": {"$ref": "#/$defs/a~1b"},
+                        "t": {"$ref": "#/$defs/a~0b"},
+                        "o": {"$ref": "#/$defs/~01"}
+                    },
+                    "required": ["s", "t", "o"]
+                }"##,
+                format!(r#"\{{[ ]?"s"[ ]?:[ ]?{INTEGER}[ ]?,[ ]?"t"[ ]?:[ ]?{STRING}[ ]?,[ ]?"o"[ ]?:[ ]?{BOOLEAN}[ ]?\}}"#).as_str(),
+                vec![r#"{"s": 1, "t": "x", "o": true}"#],
+                vec![r#"{"s": true, "t": "x", "o": true}"#, r#"{"s": 1, "t": "x", "o": null}"#],
+            ),
             // Object with internal reference to $id: $id#/$defs
             // And required list requires more than being defined
             (

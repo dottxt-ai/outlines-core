@@ -1657,4 +1657,21 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn integral_float_bounds() {
+        for (ty, kw, n) in [
+            ("string", "minLength", 2),
+            ("string", "maxLength", 2),
+            ("array", "minItems", 2),
+            ("array", "maxItems", 2),
+            ("object", "minProperties", 1),
+            ("object", "maxProperties", 0),
+        ] {
+            assert_eq!(
+                regex_from_str(&format!(r#"{{"type":"{ty}","{kw}":{n}.0}}"#), None, None).unwrap(),
+                regex_from_str(&format!(r#"{{"type":"{ty}","{kw}":{n}}}"#), None, None).unwrap(),
+            );
+        }
+    }
 }

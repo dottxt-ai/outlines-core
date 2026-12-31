@@ -1111,6 +1111,7 @@ mod tests {
                     r#""user.name+tag+sorting@example.com""#, // valid
                     r#""user_name@example.co.uk""#,         // valid
                     r#""user-name@sub.example.com""#,       // valid
+                    r#""\"user\"@test.org""#,              // JSON text of "user"@test.org
                 ],
                 vec![
                     // Invalid emails
@@ -1124,6 +1125,7 @@ mod tests {
                     r#""username@example-.com""#,          // domain cannot end with a hyphen
                     r#""username@example..com""#,          // double dot in domain name
                     r#""username@.example..com""#,         // multiple errors in domain
+                    r#"""user"@test.org""#,                // raw quotes are not JSON
                 ]
             ),
             // Nested URI and email

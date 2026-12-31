@@ -50,6 +50,7 @@ impl<'a> Parser<'a> {
     pub fn to_regex(&mut self, json: &Value) -> Result<String> {
         match json {
             Value::Object(obj) if obj.is_empty() => self.parse_empty_object(),
+            Value::Object(obj) if obj.contains_key("$ref") => self.parse_ref(obj),
             Value::Object(obj) if obj.contains_key("properties") => self.parse_properties(obj),
             Value::Object(obj) if obj.contains_key("allOf") => self.parse_all_of(obj),
             Value::Object(obj) if obj.contains_key("anyOf") => self.parse_any_of(obj),
@@ -57,7 +58,6 @@ impl<'a> Parser<'a> {
             Value::Object(obj) if obj.contains_key("prefixItems") => self.parse_prefix_items(obj),
             Value::Object(obj) if obj.contains_key("enum") => self.parse_enum(obj),
             Value::Object(obj) if obj.contains_key("const") => self.parse_const(obj),
-            Value::Object(obj) if obj.contains_key("$ref") => self.parse_ref(obj),
             Value::Object(obj) if obj.contains_key("type") => self.parse_type(obj),
             json => Err(Error::UnsupportedJsonSchema(Box::new(json.clone()))),
         }

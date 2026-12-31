@@ -834,6 +834,17 @@ mod tests {
                     r#"{ "test_dict":{"wrong_type" 1}}"#,
                 ],
             ),
+            // Object with propertyNames
+            (
+                r#"{
+                    "type": "object",
+                    "propertyNames": {"pattern": "^[a-z]+$"},
+                    "additionalProperties": {"type": "string"}
+                }"#,
+                format!(r#"\{{{WHITESPACE}(("[a-z]+"){WHITESPACE}:{WHITESPACE}{STRING}({WHITESPACE},{WHITESPACE}("[a-z]+"){WHITESPACE}:{WHITESPACE}{STRING}){{0,}})?{WHITESPACE}\}}"#).as_str(),
+                vec![r#"{"team":"blue"}"#, r#"{}"#],
+                vec![r#"{"TEAM":"blue"}"#, r#"{"team":5}"#],
+            ),
             // Object containing object with undefined keys
             (
                 r#"{

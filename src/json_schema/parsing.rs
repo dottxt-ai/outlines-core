@@ -555,10 +555,19 @@ impl<'a> Parser<'a> {
             Some(props) => self.to_regex(props)?,
         };
 
+        let key_pattern = match obj.get("propertyNames") {
+            None | Some(&Value::Bool(true)) => types::STRING.to_string(),
+            Some(Value::Object(names)) => {
+                let mut names = names.clone();
+                names.entry("type").or_insert(json!("string"));
+                self.to_regex(&Value::Object(names))?
+            }
+            Some(names) => self.to_regex(names)?,
+        };
+
         let key_value_pattern = format!(
             "{}{1}:{1}{value_pattern}",
-            types::STRING,
-            self.whitespace_pattern,
+            key_pattern, self.whitespace_pattern,
         );
         let key_value_successor_pattern =
             format!("{0},{0}{key_value_pattern}", self.whitespace_pattern,);

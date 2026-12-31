@@ -915,6 +915,26 @@ mod tests {
                 vec![r#"{"user_id": 100, "name": "John", "name2": "Marc"}"#],
                 vec![r#"{"user_id": 100, "name": "John", "name2": 0}"#],
             ),
+            // Object with internal reference and sibling properties
+            (
+                r##"{
+                    "$defs": {
+                        "target": {
+                            "type": "object",
+                            "properties": {"a": {"type": "string"}},
+                            "required": ["a"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "$ref": "#/$defs/target",
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                    "additionalProperties": false
+                }"##,
+                format!(r#"\{{[ ]?"a"[ ]?:[ ]?{STRING}[ ]?\}}"#).as_str(),
+                vec![r#"{"a":"x"}"#],
+                vec![r#"{}"#, r#"{"a":1}"#],
+            ),
             // Object with internal reference to $id: $id#/$defs
             // And required list requires more than being defined
             (

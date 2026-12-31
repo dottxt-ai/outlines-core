@@ -390,10 +390,10 @@ impl<'a> Parser<'a> {
             }
 
             let formatted_max = max_items
-                .and_then(Value::as_u64)
+                .and_then(Self::as_u64)
                 .map_or("".to_string(), |n| format!("{}", n));
             let formatted_min = min_items
-                .and_then(Value::as_u64)
+                .and_then(Self::as_u64)
                 .map_or("0".to_string(), |n| format!("{}", n));
 
             Ok(format!(
@@ -517,8 +517,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object_type(&mut self, obj: &serde_json::Map<String, Value>) -> Result<String> {
-        let min_properties = obj.get("minProperties").and_then(|v| v.as_u64());
-        let max_properties = obj.get("maxProperties").and_then(|v| v.as_u64());
+        let min_properties = obj.get("minProperties").and_then(Self::as_u64);
+        let max_properties = obj.get("maxProperties").and_then(Self::as_u64);
 
         let num_repeats = Self::get_num_items_pattern(min_properties, max_properties);
 
@@ -575,8 +575,8 @@ impl<'a> Parser<'a> {
 
     fn parse_array_type(&mut self, obj: &serde_json::Map<String, Value>) -> Result<String> {
         let num_repeats = Self::get_num_items_pattern(
-            obj.get("minItems").and_then(Value::as_u64),
-            obj.get("maxItems").and_then(Value::as_u64),
+            obj.get("minItems").and_then(Self::as_u64),
+            obj.get("maxItems").and_then(Self::as_u64),
         )
         .unwrap_or_else(|| String::from(""));
 
@@ -584,7 +584,7 @@ impl<'a> Parser<'a> {
             return Ok(format!(r"\[{0}\]", self.whitespace_pattern));
         }
 
-        let allow_empty = if obj.get("minItems").and_then(Value::as_u64).unwrap_or(0) == 0 {
+        let allow_empty = if obj.get("minItems").and_then(Self::as_u64).unwrap_or(0) == 0 {
             "?"
         } else {
             ""
@@ -650,6 +650,13 @@ impl<'a> Parser<'a> {
         }
 
         Ok((min_bound.flatten(), max_bound.flatten()))
+    }
+
+    fn as_u64(value: &Value) -> Option<u64> {
+        value.as_u64().or_else(|| {
+            let f = value.as_f64()?;
+            (f >= 0.0 && f.fract() == 0.0).then_some(f as u64)
+        })
     }
 
     fn get_num_items_pattern(min_items: Option<u64>, max_items: Option<u64>) -> Option<String> {

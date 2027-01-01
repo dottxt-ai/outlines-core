@@ -51,6 +51,8 @@
 //!     - Regular expression the string must match.
 //! - `format`
 //!     - Specifies a pre-defined format, these are supported [`FormatType`]
+//!     - `uri` generates literal ASCII URI strings using RFC 3986 generic syntax;
+//!       it does not validate scheme-specific semantics such as HTTP host requirements.
 //!
 //! #### Number
 //! - `minDigitsInteger`
@@ -1094,12 +1096,41 @@ mod tests {
                     r#""https://example.com/path?query=param#fragment""#,
                     r#""ftp://ftp.example.com/resource""#,
                     r#""urn:isbn:0451450523""#,
+                    r#""gs://bucket/object""#,
+                    r#""file:///tmp/a""#,
+                    r#""ws://localhost:8000/""#,
+                    r#""mailto:John.Doe@example.com""#,
+                    r#""tel:+1-816-555-1212""#,
+                    r#""HTTP://xn--nw2a.xn--j6w193g/""#,
+                    r#""http://127.0.0.1:8000/""#,
+                    r#""http://[::1]:8080/""#,
+                    r#""ldap://[2001:db8::7]/c=GB?objectClass?one""#,
+                    r#""http://[::ffff:192.0.2.1]/""#,
+                    r#""http://user:pass%40word@[2001:db8:0:0:0:0:0:7]:/a%20b?c=d#frag""#,
+                    r#""http://[v1.a:b]/""#,
+                    // Generic URI syntax is not scheme-specific validation.
+                    r#""htp://example.com""#,
+                    r#""http:/example.com""#,
+                    r#""http://""#,
                 ],
                 vec![
-                    r#""http:/example.com""#, // missing slash
-                    r#""htp://example.com""#, // invalid scheme
-                    r#""http://""#,           // missing host
-                    r#""example.com""#,       // missing scheme
+                    r#""1http://example.com""#,
+                    r#""ht_tp://example.com""#,
+                    r#""//example.com""#,
+                    r#""example.com""#,
+                    r#""http://example.com:abc/path""#,
+                    r#""http://example.com/%6G""#,
+                    r#""http://example.com/%A""#,
+                    r#""http://example.com/%""#,
+                    r#""https://[@example.org/test.txt""#,
+                    r#""https://example.org/foobar®.txt""#,
+                    r#""https://example.org/foobar\\.txt""#,
+                    r#""https://example.org/foobar\".txt""#,
+                    r#""https://example.org/foobar<>.txt""#,
+                    r#""https://example.org/foo bar.txt""#,
+                    r#""http://[::ffff:01.2.3.4]""#,
+                    r#""http://[2001:db8::1::2]""#,
+                    r#""http://2001:db8::1""#,
                 ]
             ),
             (
@@ -1147,7 +1178,7 @@ mod tests {
                 ],
                 vec![
                     // Invalid URI
-                    r#"{ "test_str": "cat", "test_uri": "http:/example.com", "test_email": "user@example.com" }"#,
+                    r#"{ "test_str": "cat", "test_uri": "http://example.com/%G0", "test_email": "user@example.com" }"#,
                     // Invalid email
                     r#"{ "test_str": "cat", "test_uri": "http://example.com", "test_email": "username@.com" }"#,
                 ]

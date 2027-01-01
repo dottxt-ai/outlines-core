@@ -55,8 +55,68 @@ pub static DATE: &str = r#""(?:\d{4})-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12][0-9]|
 pub static TIME: &str = r#""(2[0-3]|[01][0-9]):([0-5][0-9]):([0-5][0-9])(\\.[0-9]+)?(Z)?""#;
 // https://datatracker.ietf.org/doc/html/rfc9562 and https://stackoverflow.com/questions/136505/searching-for-uuids-in-text-with-regex
 pub static UUID: &str = r#""[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}""#;
-// https://datatracker.ietf.org/doc/html/rfc3986#appendix-B
-pub static URI: &str = r#""(?:(https?|ftp):\/\/([^\s:@]+(:[^\s:@]*)?@)?([a-zA-Z\d.-]+\.[a-zA-Z]{2,}|localhost)(:\d+)?(\/[^\s?#]*)?(\?[^\s#]*)?(#[^\s]*)?|urn:[a-zA-Z\d][a-zA-Z\d\-]{0,31}:[^\s]+)""#;
+// RFC 3986, Appendix A. URI components share unreserved, sub-delims and pct-encoded.
+macro_rules! uri_char {
+    ($extra:literal) => {
+        concat!(
+            r"(?:[A-Za-z0-9._~!$&'()*+,;=",
+            $extra,
+            r"-]|%[0-9A-Fa-f]{2})"
+        )
+    };
+}
+
+macro_rules! uri_ipv6 {
+    () => {
+        concat!(
+            // IPv6address with an ls32 suffix, factored across its seven alternatives.
+            r"(?:(?:(?:[0-9A-Fa-f]{1,4}:){6}",
+            r"|::(?:[0-9A-Fa-f]{1,4}:){5}",
+            r"|(?:[0-9A-Fa-f]{1,4})?::(?:[0-9A-Fa-f]{1,4}:){4}",
+            r"|(?:(?:[0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?::(?:[0-9A-Fa-f]{1,4}:){3}",
+            r"|(?:(?:[0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?::(?:[0-9A-Fa-f]{1,4}:){2}",
+            r"|(?:(?:[0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?::[0-9A-Fa-f]{1,4}:",
+            r"|(?:(?:[0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?::)",
+            // ls32: h16 ":" h16 / IPv4address (decimal octets 0–255).
+            r"(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|",
+            r"(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}",
+            r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]))",
+            // Remaining alternatives end in a single h16 or the compression marker.
+            r"|(?:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?::[0-9A-Fa-f]{1,4}",
+            r"|(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?::)",
+        )
+    };
+}
+
+/// RFC 3986 generic URI syntax (not scheme-specific validation).
+/// <https://www.rfc-editor.org/rfc/rfc3986#appendix-A>
+pub static URI: &str = concat!(
+    r#""[A-Za-z][A-Za-z0-9+.-]*:"#,
+    // hier-part: "//" authority path-abempty
+    r"(?://(?:",
+    uri_char!(":"),
+    r"*@)?",
+    // host: IP-literal or reg-name (the latter also covers IPv4address).
+    r"(?:\[(?:",
+    uri_ipv6!(),
+    r"|[vV][0-9A-Fa-f]+\.[A-Za-z0-9._~!$&'()*+,;=:-]+)\]|",
+    uri_char!(""),
+    r"*)(?::[0-9]*)?(?:/",
+    uri_char!(":@"),
+    r"*)*",
+    // Other hier-parts: path-absolute, path-rootless, path-empty
+    r"|(?:/?",
+    uri_char!(":@"),
+    r"+(?:/",
+    uri_char!(":@"),
+    r"*)*|/)?)",
+    // query and fragment
+    r"(?:\?",
+    uri_char!(":@/?"),
+    r"*)?(?:#",
+    uri_char!(":@/?"),
+    r#"*)?""#,
+);
 // https://www.rfc-editor.org/rfc/rfc5322 and https://stackoverflow.com/questions/13992403/regex-validation-of-email-addresses-according-to-rfc5321-rfc5322
 pub static EMAIL: &str = r#""(?:[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*|"(?:[\x01-\x08\x0b\x0c\x0e-\x1f\x21\x23-\x5b\x5d-\x7f]|\\[\x01-\x09\x0b\x0c\x0e-\x7f])*")@(?:(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\[(?:(?:(2(5[0-5]|[0-4][0-9])|1[0-9][0-9]|[1-9]?[0-9]))\.){3}(?:(2(5[0-5]|[0-4][0-9])|1[0-9][0-9]|[1-9]?[0-9])|[a-z0-9-]*[a-z0-9]:(?:[\x01-\x08\x0b\x0c\x0e-\x1f\x21-\x5a\x53-\x7f]|\\[\x01-\x09\x0b\x0c\x0e-\x7f])+)\])""#;
 
